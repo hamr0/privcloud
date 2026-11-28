@@ -295,7 +295,7 @@ one_fresh; mkdir -p "$ONE/immich/photos"; echo stray > "$ONE/immich/photos/stray
 go "\n$ONE\ndelete\n\n" step_immich_backup_once
 check 7w "mirror, Enter at the deletion question: cancelled, rc 3, nothing deleted or copied" '[ $RC = 3 ] && [ -e "$ONE/immich/photos/stray" ] && [ ! -e "$ONE/immich/photos/library" ] && [[ "$OUT" != *"Cancelled"* ]]'
 one_fresh; mkdir -p "$ONE/immich/photos"; echo stray > "$ONE/immich/photos/stray"
-go "\n$ONE\nno thanks\n" step_immich_backup_once
+go "\n$ONE\nno thanks\ny\n" step_immich_backup_once
 check 7x "anything but the word delete = append: nothing deleted" '[ $RC = 0 ] && [ -e "$ONE/immich/photos/stray" ] && ! grep -q -- --delete "$RS_LOG" && [[ "$OUT" == *"Append only"* ]]'
 one_fresh; rm -rf "$T/up"; mkdir -p "$T/up"; mkdir -p "$ONE/immich/photos"; echo precious > "$ONE/immich/photos/stray"
 go "\n$ONE\ndelete\ny\n" step_immich_backup_once

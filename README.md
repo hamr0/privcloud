@@ -27,7 +27,39 @@ git clone https://github.com/hamr0/privcloud.git && cd privcloud
 ./setup.sh
 ```
 
-![federver menu](docs/images/menu-federver.png)
+```text
+federver — Fedora XFCE Server Manager · laptop
+One box. Every service. No cloud overlords.
+─────────────────────────────────────────────────
+
+-- Initial setup (run once, in order) --
+1)  Enable SSH + auto-login + hostname  ← only step on server with monitor
+2)  SSH key auth                        ← from laptop, exit SSH first
+3)  System update
+4)  Enable auto-updates                 ← security only, kernel excluded
+5)  Install Docker                      ← log out & SSH back in after
+
+-- Services --
+6)  Manage firewall                     ← status, add/remove ports, defaults
+7)  Manage services                     ← deploy, status, start/stop/restart, logs
+
+-- Extras (optional, run anytime) --
+8)  Manage Tailscale                    ← install, status, up/down
+9)  Manage Immich                       ← status, update, upload, backup
+10) Manage WireGuard                    ← install, peers, QR, remove
+11) Manage AdGuard                      ← install DNS ad blocker, uses Tailscale
+12) Manage storage                      ← USB drives, media/data paths
+13) Manage Syncthing                    ← real-time bidirectional file sync
+14) Manage remote desktop               ← install, access XFCE via RDP
+15) Connect phone (Files app)           ← iPhone/Android open server folders over Tailscale
+
+-- Tools --
+16) Manage sync and backups             ← sync jobs, Immich backup, disk monitor
+17) Save to pass                        ← from laptop, backup everything to pass
+
+s)  Status     p)  Power     r)  Reset password     a)  Run all (3-7)     0)  Exit
+Choose:
+```
 
 ---
 

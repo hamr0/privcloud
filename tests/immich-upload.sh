@@ -67,7 +67,7 @@ check 3c "the count shown counts media files (2)" '[[ "$OUT" == *"upload 2 media
 go "goodkey\n$T/photos\n2\n\n" step_immich_upload
 check 4a "flat (and Enter = continue): no --album" '[ $RC = 0 ] && grep -q "upload --recursive  */import" "$RUN_LOG" && ! grep -q -- "--album" "$RUN_LOG"'
 go "goodkey\n$T/photos\n1\nn\n" step_immich_upload
-check 5a "answering n cancels: nothing uploaded, rc 0" '[ $RC = 0 ] && [ ! -s "$RUN_LOG" ] && [[ "$OUT" == *"Cancelled"* ]]'
+check 5a "answering n cancels: nothing uploaded, rc 3" '[ $RC = 3 ] && [ ! -s "$RUN_LOG" ]'
 
 : > "$FIX_LOG"
 go '\n' step_immich_fix_gp
@@ -78,9 +78,9 @@ mkdir -p "$T/zips"; head -c 2048 /dev/zero > "$T/zips/takeout-001.zip"
 go "$T/zips\ny\n" step_immich_fix_gp
 check 6c "fix-gp: zips found, summary, y -> scripts/google-takeout-fix.sh gets the path" '[ $RC = 0 ] && grep -qx "fixgp $T/zips" "$FIX_LOG" && [[ "$OUT" == *"Zips:    1 (2.0K)"* && "$OUT" == *"Output:  $T/zips/extracted"* && "$OUT" == *"Free:"* ]]'
 : > "$FIX_LOG"; go "$T/zips\nn\n" step_immich_fix_gp
-check 6d "fix-gp: n at the summary -> nothing run, nothing created" '[ $RC = 0 ] && [ ! -s "$FIX_LOG" ] && [ ! -e "$T/zips/extracted" ] && [[ "$OUT" == *Cancelled* ]]'
+check 6d "fix-gp: n at the summary -> nothing run, nothing created" '[ $RC = 3 ] && [ ! -s "$FIX_LOG" ] && [ ! -e "$T/zips/extracted" ]'
 go "q\n" step_immich_fix_gp
-check 6e "fix-gp: q = back (rc 2), script not called" '[ $RC = 2 ] && [ ! -s "$FIX_LOG" ]'
+check 6e "fix-gp: q = back (rc 3), script not called" '[ $RC = 3 ] && [ ! -s "$FIX_LOG" ]'
 go "$T/photos\ny\n" step_immich_fix_gp
 check 6f "fix-gp: a folder without zips is refused before any question" '[ $RC = 1 ] && [[ "$OUT" == *"No zip files found"* ]] && [ ! -s "$FIX_LOG" ]'
 stub_cmd df 'echo Avail; echo 1024'
@@ -99,9 +99,9 @@ echo staleKey > "$KEYF"
 go "goodkey\n$T/photos\n2\ny\n" step_immich_upload
 check 7d "saved key rejected: says so, asks, saves the new valid one" '[[ "$OUT" == *"saved API key was rejected"* ]] && [ "$(cat "$KEYF")" = goodkey ]'
 go "q\n" step_immich_upload
-check 7e "q at the key prompt = back (rc 2), nothing uploaded" '[ $RC = 2 ] && [ ! -s "$RUN_LOG" ]'
+check 7e "q at the key prompt = back (rc 3), nothing uploaded" '[ $RC = 3 ] && [ ! -s "$RUN_LOG" ]'
 go "\nq\n" step_immich_upload
-check 7f "q at the photos path = back (rc 2), nothing uploaded" '[ $RC = 2 ] && [ ! -s "$RUN_LOG" ]'
+check 7f "q at the photos path = back (rc 3), nothing uploaded" '[ $RC = 3 ] && [ ! -s "$RUN_LOG" ]'
 check 7g "album prompt says Enter = Flat; path prompt says q = back (read -p is silent off a tty: source checked)" 'extract_fn step_immich_upload "$SRC" | grep -q "(Enter = Flat)" && extract_fn _ask_path "$SRC" | grep -q "q = back"'
 
 
@@ -125,5 +125,5 @@ echo staleKey > "$KEYF"
 goe "goodkey\n$T/photos\n2\ny\n" step_immich_upload
 check 9d "errexit: saved key rejected, new one asked: rc 0, new key saved" '[ $RC = 0 ] && [[ "$OUT" == *"saved API key was rejected"* ]] && [ "$(cat "$KEYF")" = goodkey ]'
 goe "\n$T/photos\n1\nn\n" step_immich_upload
-check 9e "errexit: Cancel at the final question: rc 0, nothing uploaded" '[ $RC = 0 ] && [ ! -s "$RUN_LOG" ]'
+check 9e "errexit: Cancel at the final question: rc 3, nothing uploaded" '[ $RC = 3 ] && [ ! -s "$RUN_LOG" ]'
 check_total

@@ -375,7 +375,7 @@ _two_sided_gate() {
     echo -e "  ${BOLD}2)${NC} ${RED}Uninstall the remaining side${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -rp "  Choose: " reply || reply=0
+    _menu_choice reply "  Choose: " '[12]' || return 2
     case "$reply" in
         1)
             # `|| return $?`: under set -e a bare failing call would abort the script.
@@ -392,14 +392,34 @@ _two_sided_gate() {
             else "$uninst" server || return $?; fi
             return 0
             ;;
-        *) return 2 ;;
     esac
 }
 
-# Run a step: federver header (clears the screen), step name, then success/fail banner.
-# Convention: a step that returns 2 means "user picked Back before doing
-# anything" — skip the banner and the Press-Enter prompt so it feels like
-# a clean return to the main menu instead of "DONE" for a no-op.
+# One way to read a menu choice. Sets $1 to the pick and returns 0. Enter, 0 or
+# a closed stdin = Back: returns 2, $1 untouched. A typo prints "Invalid choice."
+# and re-asks the same prompt. $2 = prompt, $3 = extended regex of the valid picks
+# (0 and Enter are always Back, so leave them out). Not for prompts that state a
+# default ("Enter keeps...", "default: 1"): those keep their own read.
+#   _menu_choice c "  Choice [0-6]: " '[1-6]' || return 2
+_menu_choice() {  # var prompt valid-regex
+    local _mc_in
+    while :; do
+        read -rp "$2" _mc_in || { echo "" >&2; return 2; }
+        [[ -z "$_mc_in" || "$_mc_in" == 0 ]] && return 2
+        if [[ "$_mc_in" =~ ^($3)$ ]]; then printf -v "$1" '%s' "$_mc_in"; return 0; fi
+        fail "Invalid choice." >&2
+    done
+}
+
+# Run a step: federver header (clears the screen), step name, then the outcome.
+# What a step returns (also across `_on_server` / `setup.sh --run`, whose exit
+# code is the step's):
+#   0  it ran                 -> "✓ DONE" banner + Press Enter
+#   1  it failed              -> "✗ FAILED" banner + Press Enter
+#   2  backed out at a menu (0 / Enter) before doing anything
+#                             -> no banner, no pause: straight back to the main menu
+#   3  backed out partway (q = back at a later prompt, n at a confirm, Enter keeps)
+#                             -> dim "– Nothing changed" + Press Enter, no DONE
 run_step() {
     local step_name="$1"
     local step_func="$2"
@@ -412,7 +432,10 @@ run_step() {
     if (( rc == 2 )); then
         return
     fi
-    if (( rc == 0 )); then
+    if (( rc == 3 )); then
+        echo ""
+        echo -e "  ${DIM}– Nothing changed${NC}"
+    elif (( rc == 0 )); then
         echo ""
         echo -e "  ${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "  ${GREEN}✓ $step_name — DONE${NC}"
@@ -522,7 +545,7 @@ step_emergency() {
     echo ""
     read -p "  Continue? [Y/n] " -n 1 -r
     echo ""
-    [[ "$REPLY" =~ ^[Nn]$ ]] && { info "Cancelled."; return 0; }
+    [[ "$REPLY" =~ ^[Nn]$ ]] && { return 3; }
 
     # Step 1: Ensure systemd-resolved stub is available as fallback DNS
     # (AdGuard disables it; if AdGuard is down, nothing resolves)
@@ -832,13 +855,12 @@ step_firewall() {
     echo -e "  ${BOLD}4)${NC} Apply defaults                ${DIM}(SSH + service ports + trust Tailscale)${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " fw_choice
+    local fw_choice; _menu_choice fw_choice "  Choose: " '[1-4]' || return 2
     case $fw_choice in
         1) _fw_status ;;
         2) _fw_add ;;
         3) _fw_remove ;;
         4) _fw_defaults ;;
-        0|*) return ;;
     esac
 }
 
@@ -978,7 +1000,7 @@ _ts_uninstall() {
     echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete tailscale || return 0
+    _confirm_delete tailscale || return 3
 
     _ts_remove_local || return 1
     ok "Tailscale removed."
@@ -1090,7 +1112,7 @@ _ts_stop_both() {
     warn "Disconnect Tailscale on both laptop and server?"
     warn "Remote access via Tailscale will stop working."
     read -p "  [y/N] " -n 1 -r; echo ""
-    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
     info "Disconnecting..."
     local rec
     rec=$(_ts_state)
@@ -1237,7 +1259,7 @@ _ts_uninstall_both() {
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
     (( via_ts )) && warn "You're connected to the server over Tailscale - removing it here will drop that connection."
-    _confirm_delete tailscale || return 0
+    _confirm_delete tailscale || return 3
 
     # Server first: a laptop that reaches the server over Tailscale would cut
     # its own route by logging out before the server half ran.
@@ -1310,7 +1332,7 @@ step_tailscale() {
     echo -e "  ${BOLD}6)${NC} ${RED}Uninstall both${NC}           ${DIM}<- remove from laptop + server${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " ts_choice
+    local ts_choice; _menu_choice ts_choice "  Choose: " '[1-6]' || return 2
     case $ts_choice in
         1) step_tailscale ;;
         2) _ts_start_both ;;
@@ -1318,7 +1340,6 @@ step_tailscale() {
         4) _ts_restart_both ;;
         5) _on_server _ts_install ;;
         6) _ts_uninstall_both ;;
-        0|*) return ;;
     esac
 }
 
@@ -1337,14 +1358,13 @@ _ts_server_step() {
     echo -e "  ${BOLD}5)${NC} ${RED}Uninstall${NC}            ${DIM}<- remove tailscaled + package${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " ts_choice
+    local ts_choice; _menu_choice ts_choice "  Choose: " '[1-5]' || return 2
     case $ts_choice in
         1) _ts_status ;;
         2) _ts_up ;;
         3) _ts_down ;;
         4) _ts_install ;;
         5) _ts_uninstall ;;
-        0|*) return ;;
     esac
 }
 
@@ -1359,7 +1379,7 @@ step_storage() {
     echo -e "  ${BOLD}6)${NC} Change Immich location     ${DIM}<- Immich photos + database${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " storage_choice
+    local storage_choice; _menu_choice storage_choice "  Choose: " '[1-6]' || return 2
 
     case $storage_choice in
         1) _storage_status ;;
@@ -1368,7 +1388,6 @@ step_storage() {
         4) _storage_change_music ;;
         5) _storage_change_files ;;
         6) _storage_change_immich ;;
-        0|*) return ;;
     esac
 }
 
@@ -1586,13 +1605,12 @@ _storage_mount() {
     done <<< "$usb_parts"
 
     echo ""
-    read -p "  Which partition? " part_choice
-    local partition="${part_arr[$part_choice]}"
-
-    if [[ -z "$partition" ]]; then
-        fail "Invalid choice."
-        return 1
-    fi
+    local part_choice partition=""
+    while [[ -z "$partition" ]]; do
+        _menu_choice part_choice "  Which partition? " '[0-9]+' || return 2
+        partition="${part_arr[$part_choice]:-}"
+        [[ -n "$partition" ]] || fail "Invalid choice."
+    done
 
     # Ask mount point
     read -p "  Mount point [/mnt/data]: " mount_point
@@ -1732,21 +1750,20 @@ _storage_unmount() {
     done <<< "$entries"
 
     echo ""
-    read -p "  Which drive to unmount? " umount_choice
-    local mpoint="${mp_arr[$umount_choice]}"
+    local umount_choice mpoint=""
+    while [[ -z "$mpoint" ]]; do
+        _menu_choice umount_choice "  Which drive to unmount? " '[0-9]+' || return 2
+        mpoint="${mp_arr[$umount_choice]:-}"
+        [[ -n "$mpoint" ]] || fail "Invalid choice."
+    done
     local devname="${name_arr[$umount_choice]}"
-
-    if [[ -z "$mpoint" ]]; then
-        fail "Invalid choice."
-        return 1
-    fi
 
     warn "This will unmount /dev/$devname from $mpoint."
     warn "Navidrome/FileBrowser read from the data drive — stop them first"
     warn "(federver → 7 → 3) or the unmount will fail with 'target is busy'."
     read -p "  Continue? [y/N] " -n 1 -r
     echo ""
-    [[ ! $REPLY =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! $REPLY =~ ^[Yy]$ ]] && { return 3; }
 
     # Drop the automount unit first so it can't silently remount on next access.
     sudo systemctl stop "$(systemd-escape -p --suffix=automount "$mpoint")" 2>/dev/null || true
@@ -2032,7 +2049,7 @@ _services_status() {
 
 # Show a numbered list of containers (running or all) + an "All" option,
 # read a selection, and echo either a container name or the literal "all".
-# Returns 1 if the user cancels. Use running=0 to list stopped containers
+# Returns 2 if the user backs out (1 = nothing to pick). Use running=0 to list stopped containers
 # too (for Start/Resume), running=1 for only-running (for Stop/Restart/Logs).
 _pick_container() {
     local running="${1:-1}"
@@ -2061,15 +2078,13 @@ _pick_container() {
     done <<< "$names"
     echo -e "  ${BOLD}0)${NC} Back" >&2
     echo "" >&2
-    read -p "  Choose: " pick >&2
-    if [[ "$pick" == "a" || "$pick" == "A" ]]; then
-        echo "all"; return 0
-    elif [[ "$pick" == "0" || -z "$pick" ]]; then
-        return 1
-    elif [[ -n "${arr[$pick]:-}" ]]; then
-        echo "${arr[$pick]}"; return 0
-    fi
-    return 1
+    local pick
+    while :; do
+        _menu_choice pick "  Choose: " '[aA]|[0-9]+' || return 2
+        if [[ "$pick" == "a" || "$pick" == "A" ]]; then echo "all"; return 0; fi
+        if [[ -n "${arr[$pick]:-}" ]]; then echo "${arr[$pick]}"; return 0; fi
+        fail "Invalid choice." >&2
+    done
 }
 
 _services_action() {
@@ -2077,7 +2092,7 @@ _services_action() {
     local running_filter=1
     [[ "$action" == "start" ]] && running_filter=0
     local target
-    target=$(_pick_container "$running_filter") || { info "Cancelled."; return; }
+    target=$(_pick_container "$running_filter") || return $?
 
     local SCRIPT_DIR
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -2104,7 +2119,7 @@ _services_action() {
             warn "This will stop ALL containers on the server."
             read -p "  Continue? [y/N] " -n 1 -r
             echo ""
-            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
         fi
         cd "$SCRIPT_DIR"
         case "$action" in
@@ -2163,9 +2178,12 @@ _services_logs() {
         idx=$((idx + 1))
     done <<< "$names"
     echo ""
-    read -p "  Which container? " c
-    local name="${name_arr[$c]}"
-    [[ -z "$name" ]] && { fail "Invalid choice."; return 1; }
+    local c name=""
+    while [[ -z "$name" ]]; do
+        _menu_choice c "  Which container? " '[0-9]+' || return 2
+        name="${name_arr[$c]:-}"
+        [[ -n "$name" ]] || fail "Invalid choice."
+    done
     echo ""
     info "Last 50 lines from $name (Ctrl+C to exit follow mode)..."
     sg docker -c "docker logs --tail 50 -f '$name'" || true
@@ -2335,7 +2353,12 @@ _unified_service_picker() {
     echo -e "  ${BOLD}0)${NC} Back"
     echo -e "  ${DIM}Tailscale: federver -> 8${NC}"
     echo ""
-    read -p "  Choose: " pick
+    local pick
+    while :; do
+        _menu_choice pick "  Choose: " '[aA]|[0-9]+' || return 2
+        [[ "$pick" == [aA] || -n "${pick_map[$pick]:-}" ]] && break
+        fail "Invalid choice."
+    done
 
     # ── 9. Execute choice ──
     if [[ "$pick" == "a" || "$pick" == "A" ]]; then
@@ -2362,7 +2385,7 @@ _unified_service_picker() {
         if [[ "$action" == "stop" ]]; then
             printf '  Continue? [y/N] '; read -n 1 -r
             echo ""
-            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
         fi
         [[ "$action" == start || "$action" == restart ]] && { _picker_data_guard all || return 1; }
         local all_rc=0
@@ -2388,16 +2411,7 @@ _unified_service_picker() {
         return 0
     fi
 
-    if [[ "$pick" == "0" || -z "$pick" ]]; then
-        info "Cancelled."
-        return 0
-    fi
-
-    local chosen="${pick_map[$pick]:-}"
-    if [[ -z "$chosen" ]]; then
-        fail "Invalid choice."
-        return 1
-    fi
+    local chosen="${pick_map[$pick]}"
 
     local cname
     cname=$(echo "$chosen" | cut -d'|' -f1)
@@ -2428,7 +2442,7 @@ _unified_service_picker() {
     if [[ "$action" == "stop" ]]; then
         warn "Stop ${BOLD}$cname${NC} on the server?"
         read -p "  [y/N] " -n 1 -r; echo ""
-        [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return 0; }
+        [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
     fi
 
     [[ "$action" == start || "$action" == restart ]] && { _picker_data_guard "$cname" || return 1; }
@@ -2450,7 +2464,7 @@ step_services_wrapper() {
     echo -e "  ${BOLD}6)${NC} Deploy / redeploy          ${DIM}<- first install or change data paths${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " svc_choice
+    local svc_choice; _menu_choice svc_choice "  Choose: " '[1-6]' || return 2
     case $svc_choice in
         1)
             # Status: show laptop services locally, then SSH for server status
@@ -2462,7 +2476,6 @@ step_services_wrapper() {
         4) _unified_service_picker restart ;;
         5) _on_server _services_logs ;;
         6) _on_server step_deploy ;;
-        0|*) return ;;
     esac
 }
 
@@ -2475,7 +2488,7 @@ step_services() {
     echo -e "  ${BOLD}6)${NC} Deploy / redeploy          ${DIM}<- first install or change data paths${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " svc_choice
+    local svc_choice; _menu_choice svc_choice "  Choose: " '[1-6]' || return 2
     case $svc_choice in
         1) _services_status ;;
         2) _services_action start ;;
@@ -2483,7 +2496,6 @@ step_services() {
         4) _services_action restart ;;
         5) _services_logs ;;
         6) step_deploy ;;
-        0|*) return ;;
     esac
 }
 
@@ -2507,8 +2519,7 @@ step_deploy() {
     echo ""
     read -p "  Base data path [Enter = /mnt/data, 0 = cancel]: " base_path
     if [[ "$base_path" == "0" ]]; then
-        info "Cancelled — no changes made."
-        return 0
+        return 3
     fi
     base_path="${base_path:-$(_data_defaults FILES_LOCATION)}"
     base_path="${base_path/#\~/$HOME}"
@@ -2762,7 +2773,7 @@ _syncthing_uninstall() {
     echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete syncthing || return 0
+    _confirm_delete syncthing || return 3
 
     info "Removing syncthing container..."
     sudo docker rm -f syncthing > /dev/null 2>&1 || true
@@ -2788,7 +2799,7 @@ _syncthing_reapply_paths() {
     info "Pairings and folder shares stay intact — they live under /opt/syncthing."
     read -p "  Continue? [y/N] " -n 1 -r
     echo ""
-    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return 0; }
+    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
 
     info "Stopping + removing container..."
     sudo docker rm -f syncthing > /dev/null 2>&1 || true
@@ -3023,7 +3034,7 @@ _syncthing_skip() { # side
 _syncthing_stop_both() {
     warn "Stop Syncthing on both laptop and server?"
     read -p "  [y/N] " -n 1 -r; echo ""
-    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
     info "Stopping..."
     _syncthing_skip Laptop || { systemctl --user stop syncthing 2>/dev/null && ok "Laptop: stopped." || warn "Laptop: not running."; }
     _syncthing_skip Server || { _svc_power_remote stop syncthing \
@@ -3105,7 +3116,7 @@ _syncthing_uninstall_both() {
     echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete syncthing || return 0
+    _confirm_delete syncthing || return 3
 
     [[ "$side" != server ]] && { _syncthing_uninstall_laptop || rc=1; }
     [[ "$side" != laptop ]] && { _syncthing_uninstall_server_remote || rc=1; }
@@ -3202,7 +3213,7 @@ REMOTE_STATUS
     echo -e "  ${BOLD}9)${NC} ${RED}Uninstall both${NC}             ${DIM}<- remove from laptop + server${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " st_choice
+    local st_choice; _menu_choice st_choice "  Choose: " '[1-9]' || return 2
     case $st_choice in
         1) step_syncthing ;;
         2)
@@ -3219,7 +3230,6 @@ REMOTE_STATUS
         7) _on_server _syncthing_reapply_paths ;;
         8) ssh -t "$SERVER_USER@$SERVER_IP" "sudo docker logs --tail 50 -f syncthing" || true ;;
         9) _syncthing_uninstall_both ;;
-        0|*) return ;;
     esac
 }
 
@@ -3251,7 +3261,7 @@ _syncthing_server_step() {
     echo -e "  ${BOLD}9)${NC} ${RED}Uninstall${NC}                  ${DIM}<- stop + remove container, keep /opt/syncthing${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " st_choice
+    local st_choice; _menu_choice st_choice "  Choose: " '[1-9]' || return 2
     case $st_choice in
         1) _syncthing_status ;;
         2) _syncthing_show_device_id ;;
@@ -3265,7 +3275,6 @@ _syncthing_server_step() {
             sudo docker logs --tail 50 -f syncthing || true
             ;;
         9) _syncthing_uninstall ;;
-        0|*) return ;;
     esac
 }
 
@@ -3291,7 +3300,7 @@ _rdp_uninstall() {
     echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete xrdp || return 0
+    _confirm_delete xrdp || return 3
 
     local bad=0
     info "Stopping xrdp..."
@@ -3339,11 +3348,10 @@ step_remotedesktop() {
         echo -e "  ${BOLD}2)${NC} ${RED}Uninstall${NC}                ${DIM}<- removes xrdp, re-enables lightdm${NC}"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose: " rdp_choice
+        local rdp_choice; _menu_choice rdp_choice "  Choose: " '[12]' || return 2
         case "$rdp_choice" in
             1) info "Restarting xrdp..."; sudo systemctl restart xrdp && ok "Restarted." ;;
             2) _rdp_uninstall ;;
-            0|*) return ;;
         esac
         return 0
     fi
@@ -3500,18 +3508,17 @@ _wg_remove_peer() {
         idx=$((idx + 1))
     done <<< "$names"
     echo ""
-    read -p "  Which peer to remove? [number] " peer_choice
-
-    local peer_name="${name_arr[$peer_choice]:-}"
-    if [[ -z "$peer_name" ]]; then
-        fail "Invalid choice."
-        return
-    fi
+    local peer_choice peer_name=""
+    while [[ -z "$peer_name" ]]; do
+        _menu_choice peer_choice "  Which peer to remove? [number] " '[0-9]+' || return 2
+        peer_name="${name_arr[$peer_choice]:-}"
+        [[ -n "$peer_name" ]] || fail "Invalid choice."
+    done
 
     echo ""
     read -p "  Remove peer '${peer_name}'? [y/N] " -n 1 -r
     echo ""
-    [[ ! $REPLY =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! $REPLY =~ ^[Yy]$ ]] && { return 3; }
 
     # Remove the [Peer] block whose body contains "# <name>"
     # Paragraph-mode awk: RS="" treats blank-line-separated blocks as records.
@@ -3562,7 +3569,7 @@ _wg_uninstall() {
     echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete wireguard || return 0
+    _confirm_delete wireguard || return 3
 
     local bad=0
     info "Stopping wg0..."
@@ -3624,10 +3631,9 @@ step_wireguard() {
         echo -e "  ${BOLD}6)${NC} ${RED}Uninstall${NC}                  ${DIM}<- remove wg-quick + package${NC}"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose [1/2/3/4/5/6/0]: " wg_action
+        local wg_action; _menu_choice wg_action "  Choose [1/2/3/4/5/6/0]: " '[1-6]' || return 2
 
         case $wg_action in
-            0) return 2 ;;
             1)
                 echo ""
                 if sudo wg show wg0 &>/dev/null; then
@@ -3660,19 +3666,21 @@ step_wireguard() {
                     idx=$((idx + 1))
                 done
                 echo ""
-                read -p "  Which peer? " peer_choice
-                local chosen="${conf_arr[$peer_choice]}"
-                if [[ -n "$chosen" ]]; then
-                    echo ""
-                    echo -e "  ${BOLD}Config for $(basename "$chosen" .conf):${NC}"
-                    echo ""
-                    sudo cat "$chosen"
-                    echo ""
-                    echo -e "  ${DIM}On laptop: fedvpn → 1 (setup) → paste above → Ctrl+D${NC}"
-                    echo -e "  ${DIM}On phone: WireGuard app → scan QR below${NC}"
-                    echo ""
-                    sudo cat "$chosen" | qrencode -t UTF8
-                fi
+                local peer_choice chosen=""
+                while [[ -z "$chosen" ]]; do
+                    _menu_choice peer_choice "  Which peer? " '[0-9]+' || return 2
+                    chosen="${conf_arr[$peer_choice]:-}"
+                    [[ -n "$chosen" ]] || fail "Invalid choice."
+                done
+                echo ""
+                echo -e "  ${BOLD}Config for $(basename "$chosen" .conf):${NC}"
+                echo ""
+                sudo cat "$chosen"
+                echo ""
+                echo -e "  ${DIM}On laptop: fedvpn → 1 (setup) → paste above → Ctrl+D${NC}"
+                echo -e "  ${DIM}On phone: WireGuard app → scan QR below${NC}"
+                echo ""
+                sudo cat "$chosen" | qrencode -t UTF8
                 return
                 ;;
             2)
@@ -3935,8 +3943,7 @@ step_immich() {
     echo -e "  ${BOLD}0)${NC}  Back"
     echo -e "  ${DIM}Start / Stop / Restart: federver → 7 (Manage services)${NC}"
     echo ""
-    local c
-    read -p "  Choice [0-11]: " c
+    local c; _menu_choice c "  Choice [0-11]: " '[1-9]|1[01]' || return 2
     case "$c" in
         1)  _on_server step_immich_status ;;
         2)  _on_server step_immich_update ;;
@@ -3949,8 +3956,6 @@ step_immich() {
         9)  _on_server _immich_backup_status ;;
         10) _on_server _immich_backup_run ;;
         11) _on_server _immich_backup_remove ;;
-        0|"") return 2 ;;
-        *)  fail "Invalid choice."; return 2 ;;
     esac
 }
 
@@ -4082,7 +4087,7 @@ _ask_path() {
     else
         read -rp "  $2 (q = back): " _ap_ans
     fi
-    [[ "$_ap_ans" == q ]] && return 2
+    [[ "$_ap_ans" == q ]] && return 3
     _ap_ans="${_ap_ans/#\~/$HOME}"
     _ap_ans="${_ap_ans//\'/}"
     _ap_out="${_ap_ans//\"/}"
@@ -4128,8 +4133,7 @@ step_immich_install() {
     echo "    Config:  $_IMMICH_ENV"
     echo "    Images:  ${_IMMICH_SERVICES[*]}  (several GB the first time)"
     if ! _confirm_yn "Pull the images now?"; then
-        warn "Cancelled - nothing pulled."
-        return 0
+        return 3
     fi
 
     _immich_fix_permissions
@@ -4259,7 +4263,7 @@ step_immich_status() {
 }
 
 step_immich_config() {
-    local current_loc current_db default_loc upload_loc db_loc db_pass kept=0
+    local current_loc current_db default_loc upload_loc db_loc db_pass kept=0 pw_changed=0
     current_loc="$(_env_get UPLOAD_LOCATION "$_IMMICH_ENV")"
     current_db="$(_env_get DB_DATA_LOCATION "$_IMMICH_ENV")"
     [[ -n "$current_loc" ]] && echo "  Photos:   $current_loc"
@@ -4304,7 +4308,7 @@ step_immich_config() {
         # is still the .env.example placeholder (the documented flow).
         (( kept )) || { _set_env UPLOAD_LOCATION "$upload_loc" "$_IMMICH_ENV"
                         _set_env DB_DATA_LOCATION "$db_loc" "$_IMMICH_ENV"; }
-        [[ "$db_pass" == "$(_env_get DB_PASSWORD "$_IMMICH_ENV")" ]] || _set_env DB_PASSWORD "$db_pass" "$_IMMICH_ENV"
+        [[ "$db_pass" == "$(_env_get DB_PASSWORD "$_IMMICH_ENV")" ]] || { _set_env DB_PASSWORD "$db_pass" "$_IMMICH_ENV"; pw_changed=1; }
         chmod 600 "$_IMMICH_ENV" 2>/dev/null || true
     else
         # First time: holds the DB password - create it 0600 from the start (umask
@@ -4321,9 +4325,8 @@ EOF
         )
     fi
 
-    if (( kept )); then
-        ok "Kept - nothing changed."
-        return 0
+    if (( kept && ! pw_changed )); then
+        return 3   # Enter / same path, and nothing was written: run_step says "Nothing changed"
     fi
     ok "Config saved."
     echo "    Photos:   $upload_loc"
@@ -4431,7 +4434,7 @@ step_immich_upload() {
     while (( attempts < 3 )); do
         read -rsp "  API key${saved:+ (Enter keeps the saved one)} (from http://localhost:2283 -> Account Settings -> API Keys, q = back): " api_key
         echo ""
-        [[ "$api_key" == q ]] && return 2
+        [[ "$api_key" == q ]] && return 3
         if [[ -z "$api_key" && -n "$saved" ]]; then
             api_key="$saved"
             break
@@ -4465,7 +4468,7 @@ step_immich_upload() {
     echo ""
 
     local photo_path
-    _ask_path photo_path "Path to photos folder" || return 2
+    _ask_path photo_path "Path to photos folder" || return 3
 
     if [[ -z "$photo_path" || ! -d "$photo_path" ]]; then
         fail "Not a valid directory: $photo_path"
@@ -4495,8 +4498,7 @@ step_immich_upload() {
     echo "    $photo_path"
     echo ""
     if ! _confirm_yn "Continue?"; then
-        warn "Cancelled."
-        return 0
+        return 3
     fi
 
     echo ""
@@ -4525,7 +4527,7 @@ step_immich_fix_gp() {
     echo ""
 
     local input_path
-    _ask_path input_path "Path to folder with takeout zips (or a single .zip)" || return 2
+    _ask_path input_path "Path to folder with takeout zips (or a single .zip)" || return 3
 
     if [[ -z "$input_path" ]]; then
         fail "No path provided."
@@ -4559,7 +4561,7 @@ step_immich_fix_gp() {
         fail "Not enough free space: the zips unpack to at least their own size ($(numfmt --to=iec "$total")). Free up space or move them - nothing was started."
         return 1
     fi
-    _confirm_yn "Extract and fix now?" || { warn "Cancelled."; return 0; }
+    _confirm_yn "Extract and fix now?" || return 3
 
     bash "$(dirname "$_FV_SELF")/scripts/google-takeout-fix.sh" "$input_path"
 }
@@ -4595,14 +4597,17 @@ step_immich_backup_once() {
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
     local scope
-    read -rp "  Choose [0-3] (default: 1): " scope
+    while :; do
+        read -rp "  Choose [0-3] (default: 1): " scope || scope=0
+        [[ "$scope" =~ ^(1|2|3|0|q|)$ ]] && break
+        fail "Invalid choice."
+    done
     local do_photos=true do_db=true scope_name=both scope_text="Photos + database"
     case "$scope" in
         2)        do_db=false; scope_name=photos; scope_text="Photos only" ;;
         3)        do_photos=false; scope_name=db; scope_text="Database only" ;;
         1|"")     ;;
         0|q)      return 2 ;;
-        *)        fail "Invalid choice."; return 1 ;;
     esac
 
     # Show what we're backing up (size only what we'll copy)
@@ -4657,7 +4662,7 @@ step_immich_backup_once() {
         if [[ "$sync_mode" == mirror ]]; then
             echo ""
             _mirror_banner
-            _mirror_confirm || return 2
+            _mirror_confirm || return 3
         fi
     fi
 
@@ -4669,7 +4674,7 @@ step_immich_backup_once() {
         echo "    Scope:        $scope_text"
         echo "    Destination:  $backup_dir/"
         $do_photos && echo "    Mode:         append only"
-        _confirm_yn "Start backup?" || { warn "Cancelled."; return 0; }
+        _confirm_yn "Start backup?" || return 3
     fi
 
     # The ONE script: the installed one when it is current, else the same generator
@@ -4842,10 +4847,10 @@ step_adguard() {
         echo -e "  ${BOLD}2)${NC} Continue anyway (I'll set DNS manually per device)"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose [1/2/0]: " ts_choice
+        local ts_choice; _menu_choice ts_choice "  Choose [1/2/0]: " '[12]' || return 2
         case "$ts_choice" in
             2) info "Continuing without Tailscale — manual per-device DNS on you." ;;
-            *) info "Cancelled. Run step 8 to install Tailscale, then come back."; return 0 ;;
+            *) info "Run step 8 to install Tailscale, then come back."; return 3 ;;
         esac
         echo ""
     fi
@@ -4870,7 +4875,7 @@ step_adguard() {
         echo -e "  ${BOLD}6)${NC} ${RED}Uninstall${NC}"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose: " ag_choice
+        local ag_choice; _menu_choice ag_choice "  Choose: " '[1-6]' || return 2
         case "$ag_choice" in
             1) [[ -n "$TS_IP" ]] && _adguard_tailscale_guide "$TS_IP" || warn "Tailscale not detected." ;;
             2) _adguard_dns_upstream_guide ;;
@@ -4878,7 +4883,6 @@ step_adguard() {
             4) info "Restarting..."; _svc_power restart adguard && ok "Restarted." || fail "Restart failed." ;;
             5) sudo docker logs --tail 50 -f adguard || true ;;
             6) _adguard_uninstall ;;
-            0|*) return ;;
         esac
         return 0
     fi
@@ -4907,8 +4911,7 @@ step_adguard() {
         read -p "  Disable the stub listener and continue? [Y/n] " -n 1 -r
         echo ""
         if [[ "$REPLY" =~ ^[Nn]$ ]]; then
-            info "Cancelled. No changes made."
-            return 0
+            return 3
         fi
 
         info "Disabling systemd-resolved stub listener..."
@@ -5012,7 +5015,8 @@ ADGUARDEOF
 }
 
 # Ask the user to literally type the service name to confirm a destructive
-# action. Blank input or a mismatch cancels. Returns 0 on match, 1 otherwise.
+# action. Blank input or a mismatch cancels. Returns 0 on match, 3 otherwise (callers
+# pass the 3 on: run_step shows "Nothing changed").
 # Uses printf for the prompt because `read -p` doesn't interpret the color
 # escape sequences, which would show up as literal \033[1m text.
 _confirm_delete() {
@@ -5021,12 +5025,11 @@ _confirm_delete() {
     printf "  Type \"${BOLD}${RED}${name}${NC}\" to confirm deletion (blank = cancel): "
     read -r reply
     if [[ -z "$reply" ]]; then
-        info "Cancelled. Nothing deleted."
-        return 1
+        return 3
     fi
     if [[ "$reply" != "$name" ]]; then
         fail "Input '${reply}' did not match '${name}'. Cancelled. Nothing deleted."
-        return 1
+        return 3
     fi
     return 0
 }
@@ -5052,7 +5055,7 @@ _adguard_uninstall() {
     echo -e "    ${GREEN}•${NC} Core services (Immich, Navidrome, etc.) untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete adguard || return 0
+    _confirm_delete adguard || return 3
 
     local bad=0
     info "Removing adguard container..."
@@ -5453,7 +5456,7 @@ step_immich_backup() {
     [[ -n "$cur_oncal" ]] && echo "  Current schedule: $(_sched_text "$cur_oncal")${cur_dest:+ -> $cur_dest}"
     local keep_hint="Enter = "; [[ -n "$cur_dest" ]] && keep_hint="Enter keeps it: "
     read -rp "  Backup destination (${keep_hint}${default_dir}, q = back): " BACKUP_DIR   # -r: a backslash in a path is kept
-    [[ "$BACKUP_DIR" == "q" ]] && return 2
+    [[ "$BACKUP_DIR" == "q" ]] && return 3
     BACKUP_DIR="${BACKUP_DIR:-$default_dir}"
     BACKUP_DIR=$(realpath -m "$BACKUP_DIR")
     [[ "$BACKUP_DIR" != *$'\n'* ]] || { fail "A destination cannot contain a line break."; return 1; }
@@ -5468,7 +5471,7 @@ step_immich_backup() {
             warn "A disk failure would lose the originals AND the backup."
             warn "An external/USB drive is strongly advised."
             local ok_same; read -p "  Continue anyway? [y/N]: " ok_same
-            [[ "$ok_same" =~ ^[Yy]$ ]] || return 2
+            [[ "$ok_same" =~ ^[Yy]$ ]] || return 3
         fi
     fi
 
@@ -5479,14 +5482,18 @@ step_immich_backup() {
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
     local cadence oncal retention_days
-    if [[ -n "$cur_oncal" ]]; then
-        read -p "  Choice [0-2] (Enter keeps the current: $(_sched_text "$cur_oncal")): " cadence
-        [[ -z "$cadence" ]] && cadence=keep
-    else
-        read -p "  Choice [0-2]: " cadence
-    fi
+    while :; do
+        if [[ -n "$cur_oncal" ]]; then
+            read -p "  Choice [0-2] (Enter keeps the current: $(_sched_text "$cur_oncal")): " cadence || cadence=0
+            [[ -z "$cadence" ]] && cadence=keep
+        else
+            read -p "  Choice [0-2]: " cadence || cadence=0
+        fi
+        [[ "$cadence" =~ ^(0|1|2|keep|)$ ]] && break
+        fail "Invalid choice."
+    done
     case $cadence in
-        0|"") return 2 ;;
+        0|"") return 3 ;;
         keep) oncal="$cur_oncal"; [[ "$cur_oncal" == "*-*-* "* ]] && retention_days=7 || retention_days=21 ;;
         1) oncal="*-*-* 03:00:00"; retention_days=7 ;;
         2)
@@ -5497,22 +5504,24 @@ step_immich_backup() {
             echo ""
             local day cur_day=""
             case "$cur_oncal" in Sun\ *) cur_day=1 ;; Mon\ *) cur_day=2 ;; Sat\ *) cur_day=3 ;; esac
-            if [[ -n "$cur_day" ]]; then
-                read -p "  Choice [0-3] (Enter keeps the current: $(_sched_text "$cur_oncal")): " day
-                day="${day:-$cur_day}"
-            else
-                read -p "  Choice [0-3]: " day
-            fi
+            while :; do
+                if [[ -n "$cur_day" ]]; then
+                    read -p "  Choice [0-3] (Enter keeps the current: $(_sched_text "$cur_oncal")): " day || day=0
+                    day="${day:-$cur_day}"
+                else
+                    read -p "  Choice [0-3]: " day || day=0
+                fi
+                [[ "$day" =~ ^[0-3]?$ ]] && break
+                fail "Invalid choice."
+            done
             case $day in
-                0|"") return 2 ;;
+                0|"") return 3 ;;
                 1) oncal="Sun *-*-* 03:00:00" ;;
                 2) oncal="Mon *-*-* 03:00:00" ;;
                 3) oncal="Sat *-*-* 03:00:00" ;;
-                *) fail "Invalid choice."; return 1 ;;
             esac
             retention_days=21   # 3 weeks of weekly dumps
             ;;
-        *) fail "Invalid choice."; return 1 ;;
     esac
 
     # One summary, one confirm; nothing is created or installed before it.
@@ -5521,7 +5530,7 @@ step_immich_backup() {
     echo "    Destination: $BACKUP_DIR"
     echo "    Schedule:    $(_sched_text "$oncal")"
     echo "    Retention:   ${retention_days} days of DB dumps (photos: append-only copy)"
-    _confirm_yn "Set up this backup?" || { warn "Cancelled - nothing changed."; return 0; }
+    _confirm_yn "Set up this backup?" || return 3
     sudo mkdir -p "$BACKUP_DIR"
 
     # Tear down the legacy step-8 cron line if it exists, so we don't double-run.
@@ -5624,7 +5633,7 @@ _immich_backup_run() { # [--yes] [--wait]  (--yes: the caller just asked; --wait
         echo -e "  ${BOLD}Run the scheduled backup now${NC}"
         echo "    Destination: $(_configured_backup_dir)"
         echo "    Last run:    ${last_run:-none logged yet}"
-        _confirm_yn "Start it now?" || { warn "Cancelled."; return 0; }
+        _confirm_yn "Start it now?" || return 3
     fi
     if ! sudo -v; then
         fail "Need sudo to start the backup — nothing was started."
@@ -5851,7 +5860,7 @@ _immich_backup_remove() {
     echo ""
     warn "This removes the SCHEDULE only — existing backup files are NOT deleted."
     local c; read -p "  Remove this scheduled Immich backup? [y/N]: " c
-    [[ "$c" =~ ^[Yy]$ ]] || { info "Kept."; return 2; }
+    [[ "$c" =~ ^[Yy]$ ]] || { return 3; }
 
     # Acquire sudo ONCE up front. This menu is called as `... || true`, which
     # disables `set -e` inside the function — so without this check the sudo
@@ -5892,7 +5901,7 @@ _immich_backup_remove() {
 # (federver → 9 lists the same four actions flat and calls step_immich_backup /
 # _immich_backup_status / _immich_backup_run / _immich_backup_remove directly;
 # both drive the same single schedule.)
-# `|| true` on each action: a step returning 2 (Back) must not abort under set -e.
+# `|| rc=$?` on each action: a step returning 2/3 (Back / nothing changed) must not abort under set -e.
 step_immich_backup_menu() {
     echo ""
     echo -e "  ${BOLD}Scheduled Immich backup${NC}"
@@ -5906,15 +5915,14 @@ step_immich_backup_menu() {
     # → 14 → 6 redraws a fresh menu) rather than looping here and re-prompting
     # after each action. Back/invalid → 2 so the caller treats it as a clean
     # "Back" with no DONE banner.
-    local c; read -p "  Choice [0-4]: " c
+    local c rc=0; _menu_choice c "  Choice [0-4]: " '[1-4]' || return 2
     case "$c" in
-        1) step_immich_backup    || true ;;
-        2) _immich_backup_status || true ;;
-        3) _immich_backup_run    || true ;;
-        4) _immich_backup_remove || true ;;
-        0|"") return 2 ;;
-        *) fail "Invalid choice."; return 2 ;;
+        1) step_immich_backup    || rc=$? ;;
+        2) _immich_backup_status || rc=$? ;;
+        3) _immich_backup_run    || rc=$? ;;
+        4) _immich_backup_remove || rc=$? ;;
     esac
+    (( rc == 2 || rc == 3 )) && return $rc   # backed out: say so; any other failure stays swallowed, as before
     return 0
 }
 
@@ -6118,8 +6126,8 @@ _disk_check_remove() {
     fi
     printf "  Type \"${BOLD}${RED}disk-check${NC}\" to confirm removal (blank = cancel): "
     read -r reply
-    if [[ -z "$reply" ]]; then info "Cancelled. Nothing removed."; return 0; fi
-    if [[ "$reply" != "disk-check" ]]; then fail "Input '${reply}' did not match 'disk-check'. Cancelled. Nothing removed."; return 0; fi
+    if [[ -z "$reply" ]]; then return 3; fi
+    if [[ "$reply" != "disk-check" ]]; then fail "Input '${reply}' did not match 'disk-check'. Cancelled. Nothing removed."; return 3; fi
     new=$(_cron_drop "$cur" "" disk-check)
     _cron_set root "$new" || { fail "Could not update root's crontab - disk-check cron NOT removed."; return 1; }
     sudo rm -f /usr/local/bin/disk-check.sh || rc=$?
@@ -6217,7 +6225,7 @@ step_disk_monitor() {
                 "") push_url="$found"; break ;;
                 p|P) break ;;
                 r|R) _disk_check_remove; return $? ;;
-                q|Q) return 2 ;;
+                q|Q) return 3 ;;
                 *) warn "Enter, p, r or q." ;;
             esac
         done
@@ -6226,8 +6234,7 @@ step_disk_monitor() {
     if [[ -z "$push_url" ]]; then
         read -p "  Paste the Push URL (q/Enter = back): " push_url
         if [[ -z "$push_url" || "$push_url" == "q" ]]; then
-            info "No changes."
-            return 2
+            return 3
         fi
     fi
 
@@ -6672,7 +6679,7 @@ _mirror_preview() {
     [[ -t 1 ]] && printf '\r\033[K'
     if (( intr )); then
         rm -f "$list"
-        echo ""; info "Cancelled - nothing changed."
+        echo ""
         return 1
     fi
     if (( rc != 0 )); then
@@ -6756,7 +6763,6 @@ _mirror_delete_q() {  # copy|save
         fi
         read -r reply || reply=""
         if [[ "${reply//,/}" == "$_mirror_want" ]]; then return 0; fi
-        info "Cancelled - nothing changed."
         return 1
     fi
     if [[ "$1" == save ]]; then
@@ -6766,7 +6772,6 @@ _mirror_delete_q() {  # copy|save
     fi
     read -r reply || reply=""
     if [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]; then return 0; fi
-    info "Cancelled - nothing changed."
     return 1
 }
 
@@ -6779,7 +6784,7 @@ _mirror_confirm() {
     _mirror_flush
     read -p "  Proceed? [y/N] " -n 1 -r
     echo ""
-    [[ $REPLY =~ ^[Yy]$ ]] || { info "Cancelled."; return 1; }
+    [[ $REPLY =~ ^[Yy]$ ]] || return 1
 }
 
 # A source that is a symlink to a directory: `rsync link dest/` copies the link itself (a few
@@ -6818,12 +6823,12 @@ _src_size() {
 
 # One-time copies: ask the mode and, for a mirror, guard + preview + confirm.
 # rc 0 = go on (sync_mode set; also fills the caller's mirror_flag array with
-# --delete for a mirror), 2 = refused / cancelled (nothing changed).
+# --delete for a mirror), 3 = refused / cancelled (nothing changed).
 _mirror_gate() {  # src_loc src_path dest_label append_cmd dest_loc dest_root
     mirror_flag=()
     _mirror_ask
     [[ "$sync_mode" == mirror ]] || return 0
-    _mirror_preview "$1" "$2" "$3" "$(_mirror_dry_cmd "$4")" copy "$5" "$6" || return 2
+    _mirror_preview "$1" "$2" "$3" "$(_mirror_dry_cmd "$4")" copy "$5" "$6" || return 3
     mirror_flag=(--delete)
     return 0
 }
@@ -7218,7 +7223,7 @@ _sync_change_mode() {  # job_name
     _mirror_ask
     if [[ "$sync_mode" == mirror ]]; then
         _sync_job_operands
-        _mirror_preview "$J_src_loc" "$J_src" "$_sj_shown" "$(_mirror_dry_cmd "$_sj_cmd")" save "$J_dest_loc" "$_sj_root" || return 2
+        _mirror_preview "$J_src_loc" "$J_src" "$_sj_shown" "$(_mirror_dry_cmd "$_sj_cmd")" save "$J_dest_loc" "$_sj_root" || return 3
     fi
     J_mode=$sync_mode
     _sync_rec_write || return 1
@@ -7253,14 +7258,13 @@ _sync_execute_or_schedule() {
     echo -e "  ${BOLD}2)${NC} Schedule as recurring job"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [1/2/0]: " action
+    local action; _menu_choice action "  Choice [1/2/0]: " '[12]' || return 2
     case $action in
-        0) return 2 ;;
         1)
             if [[ "$mode" == mirror ]]; then
-                _mirror_preview "$J_src_loc" "$src" "$_sj_shown" "$dry_cmd" copy "$J_dest_loc" "$_sj_root" || return 2
+                _mirror_preview "$J_src_loc" "$src" "$_sj_shown" "$dry_cmd" copy "$J_dest_loc" "$_sj_root" || return 3
                 # Run now has no summary box: the deletion question is the one question.
-                (( _mirror_n > 0 )) && { _mirror_delete_q copy || return 2; }
+                (( _mirror_n > 0 )) && { _mirror_delete_q copy || return 3; }
             fi
             _sync_prepare_dest
             J_name=${src%/}; J_name=${J_name##*/}
@@ -7274,7 +7278,7 @@ _sync_execute_or_schedule() {
             ;;
         2)
             local sched_out sched_kind sched_spec job_name reason
-            sched_out=$(_sync_pick_schedule) || return 1
+            sched_out=$(_sync_pick_schedule) || return $?
             sched_kind="${sched_out%% *}"
             sched_spec="${sched_out#* }"
 
@@ -7282,7 +7286,7 @@ _sync_execute_or_schedule() {
             default_name=$(_sync_default_name "$src")
             while :; do
                 read -p "  Name for this job [${default_name}, q=back]: " job_name || return 1
-                [[ "$job_name" == "q" ]] && return
+                [[ "$job_name" == "q" ]] && return 3
                 job_name="${job_name:-$default_name}"
                 job_name=${job_name,,}; job_name=${job_name// /-}
                 if ! reason=$(_sync_valid_name "$job_name"); then fail "$reason"; continue; fi
@@ -7293,7 +7297,7 @@ _sync_execute_or_schedule() {
             done
 
             if [[ "$mode" == mirror ]]; then
-                _mirror_preview "$J_src_loc" "$src" "$_sj_shown" "$dry_cmd" save "$J_dest_loc" "$_sj_root" || return 2
+                _mirror_preview "$J_src_loc" "$src" "$_sj_shown" "$dry_cmd" save "$J_dest_loc" "$_sj_root" || return 3
             fi
 
             local script_path="$HOME/.local/bin/sync-${job_name}.sh"
@@ -7324,10 +7328,6 @@ _sync_execute_or_schedule() {
             (( run_rc == 0 )) || { fail "Sync failed on initial run."; return 1; }
             echo ""
             ok "Initial sync complete. Job scheduled."
-            ;;
-        *)
-            fail "Invalid choice."
-            return 1
             ;;
     esac
 }
@@ -7431,7 +7431,8 @@ _cron_to_english() {
 # Prompt the user for a schedule. Echoes one of the following to stdout:
 #   cron <5-field expression>
 #   timer <OnCalendar spec>         (jitter is always 6h, applied at install)
-# All UI goes to stderr so callers can capture the result cleanly.
+# All UI goes to stderr so callers can capture the result cleanly. Returns 2 when the
+# user backs out of a menu (callers pass it on), 1 on a failure.
 _sync_pick_schedule() {
     {
         echo ""
@@ -7446,8 +7447,7 @@ _sync_pick_schedule() {
         echo ""
     } >&2
     local sched_choice schedule
-    read -p "  Schedule [0-5]: " sched_choice >&2
-    [[ -z "$sched_choice" || "$sched_choice" == "0" ]] && return 1
+    _menu_choice sched_choice "  Schedule [0-5]: " '[1-5]' || return 2
     case $sched_choice in
         1) echo "cron 0 * * * *"; return ;;
         2) echo "cron 0 */6 * * *"; return ;;
@@ -7464,13 +7464,11 @@ _sync_pick_schedule() {
                 echo ""
             } >&2
             local day_choice oncal
-            read -p "  Day [0-3]: " day_choice >&2
-            [[ -z "$day_choice" || "$day_choice" == "0" ]] && return 1
+            _menu_choice day_choice "  Day [0-3]: " '[1-3]' || return 2
             case $day_choice in
                 1) oncal="Sat" ;;
                 2) oncal="Sun" ;;
                 3) oncal="weekly" ;;
-                *) fail "Invalid choice." >&2; return 1 ;;
             esac
             echo "timer ${oncal}"
             return
@@ -7514,7 +7512,6 @@ _sync_pick_schedule() {
                 info "Try again:" >&2
             done
             ;;
-        *) fail "Invalid choice." >&2; return 1 ;;
     esac
     echo "cron $schedule"
 }
@@ -7578,12 +7575,12 @@ _sync_edit_job() {
     echo ""
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Pick a job [number]: " pick
-    [[ -z "$pick" || "$pick" == "0" ]] && return
-    if [[ ! "$pick" =~ ^[0-9]+$ ]] || (( pick < 1 || pick > ${#_sync_jobs[@]} )); then
+    local pick
+    while :; do
+        _menu_choice pick "  Pick a job [number]: " '[0-9]+' || return 2
+        (( pick >= 1 && pick <= ${#_sync_jobs[@]} )) && break
         fail "Invalid choice."
-        return
-    fi
+    done
 
     local i=$((pick-1))
     local job_name="${_sync_jobs[i]}"
@@ -7612,7 +7609,7 @@ _sync_edit_job() {
     echo -e "    ${BOLD}6)${NC} Change copy mode"
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [0-6]: " action
+    local action; _menu_choice action "  Choice [0-6]: " '[1-6]' || return 2
     case $action in
         1) _sync_change_schedule "$job_name" "$old_line" "$job_type" ;;
         2)
@@ -7673,8 +7670,6 @@ _sync_edit_job() {
             ;;
         5) _sync_job_delete "$job_name" "$job_type" "$old_line" ;;
         6) _sync_change_mode "$job_name" ;;
-        0) return ;;
-        *) fail "Invalid choice." ;;
     esac
 }
 
@@ -7688,7 +7683,7 @@ _sync_rec_set_schedule() {  # name kind spec
 _sync_change_schedule() {
     local job_name="$1" old_line="$2" old_type="$3"
     local sched_out sched_kind sched_spec msg
-    sched_out=$(_sync_pick_schedule) || return 1
+    sched_out=$(_sync_pick_schedule) || return $?
     sched_kind="${sched_out%% *}"
     sched_spec="${sched_out#* }"
 
@@ -7793,7 +7788,7 @@ _sync_show_status() {
         else
             grep -q "disk-check" <<<"$server_crons" && continue
         fi
-        local _hint="14 → 7"; [[ "$_n" == immich-backup ]] && _hint="14 → 6"
+        local _hint="16 → 2"; [[ "$_n" == immich-backup ]] && _hint="16 → 5"
         if $cron_known; then
             echo -e "  ${YELLOW}$(printf '%-20s %-18s' "$_n" "not scheduled")${NC} reinstall via $_hint"
         else
@@ -7876,7 +7871,7 @@ _sync_show_status() {
                 # alert-only log. Missing = old script not yet reinstalled.
                 if [[ "$when" == "never" ]]; then
                     when="—"
-                    status="${DIM}no run recorded (reinstall via 14 → 7)${NC}"
+                    status="${DIM}no run recorded (reinstall via 16 → 6)${NC}"
                 elif [[ "$age" =~ ^-?[0-9]+$ ]] && (( age > 720 )); then
                     # Cron runs every 5 min; >12 min old means it stopped running.
                     status="${YELLOW}⚠ stale (last ${when})${NC}"
@@ -7985,7 +7980,7 @@ _sync_list_jobs() {
 _sync_job_delete() {  # name type line
     local name=$1 type=$2 line=$3
     echo ""
-    _confirm_delete "sync-${name}" || return 0
+    _confirm_delete "sync-${name}" || return 3
     if [[ "$type" == cron ]]; then
         _cron_remove_line "$line" || return 1
     else
@@ -8039,7 +8034,7 @@ _pick_local_path() {
         if [[ "$show_presets" == "true" ]]; then
             _list_local_sources
             read -p "  Choose [number, path, q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             if [[ "$choice" =~ ^[0-9]+$ ]]; then
                 local_path="${sources[$choice]}"
             else
@@ -8047,7 +8042,7 @@ _pick_local_path() {
             fi
         else
             read -p "  Absolute path [q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             local_path="$choice"
         fi
 
@@ -8126,7 +8121,7 @@ _pick_server_path() {
     while (( attempts < 3 )); do
         if [[ "$show_presets" == "true" ]]; then
             read -p "  Choose [number, path, q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             if [[ "$choice" =~ ^[0-9]+$ ]]; then
                 if (( choice >= 1 && choice <= ${#_sp_path[@]} )); then server_path="${_sp_path[choice-1]}"
                 else
@@ -8137,7 +8132,7 @@ _pick_server_path() {
             else server_path="$choice"; fi
         else
             read -p "  Absolute path [q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             server_path="$choice"
         fi
 
@@ -8188,8 +8183,7 @@ _pick_copy_mode() {
     echo -e "    ${BOLD}2)${NC} Only its contents   ${DIM}→ files land directly in the destination${NC}"
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Select [1/2]: " mode
-    [[ -z "$mode" || "$mode" == "0" ]] && return 2
+    local mode; _menu_choice mode "  Select [1/2]: " '[12]' || return 2
     [[ "$mode" == "2" ]] && copy_mode="contents" || copy_mode="folder"
 
     # Top-level listing of the source, used only to draw the preview tree.
@@ -8248,26 +8242,13 @@ _sync_one_time_backup() {
     echo ""
 
     local direction
-    local dir_attempts=0
-    while (( dir_attempts < 3 )); do
-        echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
-        echo -e "  ${BOLD}2)${NC} Download: server → laptop"
-        echo -e "  ${BOLD}3)${NC} Local:    laptop → laptop    ${DIM}(e.g. backup to a USB drive)${NC}"
-        echo -e "  ${BOLD}4)${NC} Server:   server → server    ${DIM}(e.g. data drive → backup drive on the server)${NC}"
-        echo -e "  ${BOLD}0)${NC} Back"
-        echo ""
-        read -p "  Choice [1/2/3/4/0]: " direction
-        [[ "$direction" == "0" ]] && return 2
-        [[ "$direction" =~ ^[1234]$ ]] && break
-        ((dir_attempts++))
-        if (( dir_attempts < 3 )); then
-            fail "Invalid choice. Try again. ($((3-dir_attempts)) attempts left)"
-            echo ""
-        else
-            fail "3 invalid attempts. Aborting."
-            return 1
-        fi
-    done
+    echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
+    echo -e "  ${BOLD}2)${NC} Download: server → laptop"
+    echo -e "  ${BOLD}3)${NC} Local:    laptop → laptop    ${DIM}(e.g. backup to a USB drive)${NC}"
+    echo -e "  ${BOLD}4)${NC} Server:   server → server    ${DIM}(e.g. data drive → backup drive on the server)${NC}"
+    echo -e "  ${BOLD}0)${NC} Back"
+    echo ""
+    _menu_choice direction "  Choice [1/2/3/4/0]: " '[1-4]' || return 2
 
     case $direction in
         1)
@@ -8302,7 +8283,7 @@ _sync_one_time_backup() {
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            _mirror_confirm || return
+            _mirror_confirm || return 3
 
             ssh -t "$SERVER_USER@$SERVER_IP" "sudo mkdir -p $(_shq "$dest_display") && sudo chown $SERVER_USER:$SERVER_USER $(_shq "$dest_display")" || { fail "Could not prepare destination."; return 1; }
             rsync $_RSYNC_FLAGS "${mirror_flag[@]}" "$rsync_src" "$SERVER_USER@$SERVER_IP:$dst_path/" || { fail "Backup failed."; return 1; }
@@ -8362,7 +8343,7 @@ _sync_one_time_backup() {
             $dst_needs_priv && echo -e "  ${DIM}Destination isn't writable — it's written under local sudo.${NC}"
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            _mirror_confirm || return
+            _mirror_confirm || return 3
 
             # Authorize LOCAL sudo for this one copy, if the destination needs it.
             # Local sudo tickets survive between commands (same controlling terminal
@@ -8513,7 +8494,7 @@ _sync_one_time_backup() {
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            _mirror_confirm || return
+            _mirror_confirm || return 3
 
             mkdir -p "$dst_path" || { fail "Could not create destination."; return 1; }
             rsync $_RSYNC_FLAGS "${mirror_flag[@]}" "$rsync_src" "$dst_path/" || { fail "Backup failed."; return 1; }
@@ -8552,7 +8533,7 @@ _sync_one_time_backup() {
                 _server_sudo_pw_prompt || pw_rc=$?
                 if (( pw_rc == 2 )); then fail "Server unreachable - nothing changed."; return 1; fi
                 if (( pw_rc != 0 )); then fail "Wrong sudo password - nothing changed."; return 1; fi
-                _mirror_preview sudo "$src_path" "$dest_display" "$(_mirror_dry_cmd "$append_cmd")" copy server "$dst_path" || { unset _SRV_PW; return 2; }
+                _mirror_preview sudo "$src_path" "$dest_display" "$(_mirror_dry_cmd "$append_cmd")" copy server "$dst_path" || { unset _SRV_PW; return 3; }
             fi
 
             echo ""
@@ -8564,7 +8545,7 @@ _sync_one_time_backup() {
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             info "Runs with sudo on the server (Immich data is root-owned); you may be prompted for the server password."
 
-            _mirror_confirm || { unset _SRV_PW; return; }
+            _mirror_confirm || { unset _SRV_PW; return 3; }
 
             if [[ "$sync_mode" == mirror ]]; then
                 _server_sudo_run "exec 2>&1; mkdir -p $(_shq "$dest_display") && $(_rsync_with "$append_cmd" --delete)" || { unset _SRV_PW; fail "Mirror failed."; return 1; }
@@ -8601,7 +8582,7 @@ step_manage_sync() {
     echo -e "  ${BOLD}6)${NC} Disk space              ${DIM}← Kuma heartbeat every 5 min${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [0-6]: " sync_choice
+    local sync_choice; _menu_choice sync_choice "  Choice [0-6]: " '[1-6]' || return 2
     case $sync_choice in
         1) _sync_show_status ;;
         2) step_sync ;;
@@ -8609,8 +8590,6 @@ step_manage_sync() {
         4) _sync_one_time_backup ;;
         5) _on_server step_immich_backup_menu ;;
         6) _on_server step_disk_monitor ;;
-        0) return 2 ;;
-        *) fail "Invalid choice." ;;
     esac
 }
 
@@ -8618,25 +8597,13 @@ step_sync() {
     info "Transfer or delete files between this laptop and the server."
     info "Run this from your LAPTOP, not over SSH."
     echo ""
-    local dir_attempts=0
-    while (( dir_attempts < 3 )); do
-        echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
-        echo -e "  ${BOLD}2)${NC} Download: server → laptop"
-        echo -e "  ${BOLD}3)${NC} Delete:   remove files"
-        echo -e "  ${BOLD}0)${NC} Back"
-        echo ""
-        read -p "  Choice [1/2/3/0]: " direction
-        [[ "$direction" == "0" ]] && return 2
-        [[ "$direction" =~ ^[123]$ ]] && break
-        ((dir_attempts++))
-        if (( dir_attempts < 3 )); then
-            fail "Invalid choice. Try again. ($((3-dir_attempts)) attempts left)"
-            echo ""
-        else
-            fail "3 invalid attempts. Aborting."
-            return 1
-        fi
-    done
+    local direction
+    echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
+    echo -e "  ${BOLD}2)${NC} Download: server → laptop"
+    echo -e "  ${BOLD}3)${NC} Delete:   remove files"
+    echo -e "  ${BOLD}0)${NC} Back"
+    echo ""
+    _menu_choice direction "  Choice [1/2/3/0]: " '[1-3]' || return 2
 
     case $direction in
         1)
@@ -8708,8 +8675,7 @@ step_sync() {
             echo -e "    ${BOLD}2)${NC} Server"
             echo -e "    ${BOLD}0)${NC} Back"
             echo ""
-            read -p "  Where [0/1/2]: " del_where
-            [[ -z "$del_where" || "$del_where" == "0" ]] && return 2
+            local del_where; _menu_choice del_where "  Where [0/1/2]: " '[12]' || return 2
 
             case $del_where in
                 1)
@@ -8721,7 +8687,7 @@ step_sync() {
                     echo -e "  ${RED}This will permanently delete: $del_path${NC}"
                     read -p "  Are you sure? [y/N] " -n 1 -r
                     echo ""
-                    [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
+                    [[ ! $REPLY =~ ^[Yy]$ ]] && return 3
                     sudo rm -rf "$del_path" || { fail "Delete failed."; return 1; }
                     ;;
                 2)
@@ -8733,12 +8699,8 @@ step_sync() {
                     echo -e "  ${RED}This will permanently delete: $SERVER_USER@$SERVER_IP:$del_path${NC}"
                     read -p "  Are you sure? [y/N] " -n 1 -r
                     echo ""
-                    [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
+                    [[ ! $REPLY =~ ^[Yy]$ ]] && return 3
                     ssh -t "$SERVER_USER@$SERVER_IP" "sudo rm -rf '$del_path'" || { fail "Delete failed."; return 1; }
-                    ;;
-                *)
-                    fail "Invalid choice."
-                    return
                     ;;
             esac
 
@@ -8960,7 +8922,7 @@ step_power() {
     echo -e "  ${BOLD}1)${NC} Shutdown"
     echo -e "  ${BOLD}2)${NC} Restart"
     echo ""
-    read -p "  Choose [1/2]: " power_choice
+    local power_choice; _menu_choice power_choice "  Choose [1/2]: " '[12]' || return 2
 
     # Run locally when on server, SSH from laptop.
     local runner
@@ -8981,7 +8943,7 @@ step_power() {
                 ok "Shutting down..."
                 $runner shutdown now
             else
-                info "Cancelled."
+                return 3
             fi
             ;;
         2)
@@ -8994,11 +8956,8 @@ step_power() {
                 ok "Restarting..."
                 $runner reboot
             else
-                info "Cancelled."
+                return 3
             fi
-            ;;
-        *)
-            fail "Invalid choice."
             ;;
     esac
 }
@@ -9219,7 +9178,7 @@ step_reset_password() {
     echo -e "  ${BOLD}4)${NC} Uptime Kuma     ${DIM}(port 3001)${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Which service? " reset_choice
+    local reset_choice; _menu_choice reset_choice "  Which service? " '[1-4]' || return 2
 
     case $reset_choice in
         1)
@@ -9289,7 +9248,7 @@ step_reset_password() {
             read -p "  Continue? [y/N] " -n 1 -r
             echo ""
             if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                return
+                return 3
             fi
             cd "$SCRIPT_DIR"
             _compose down uptime-kuma > /dev/null 2>&1
@@ -9298,7 +9257,6 @@ step_reset_password() {
             ok "Uptime Kuma reset. Open to create new account:"
             echo -e "    ${BLUE}http://$IP:3001${NC}"
             ;;
-        0|*) return ;;
     esac
 }
 
@@ -9776,7 +9734,7 @@ _smb_setup() {
     printf '  Continue? [Y/n] '
     read -n 1 -r
     echo ""
-    if [[ "$REPLY" =~ ^[Nn]$ ]]; then info "Cancelled. Nothing changed."; return 0; fi
+    if [[ "$REPLY" =~ ^[Nn]$ ]]; then return 3; fi
     echo ""
     if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         fail "Login name '$user' is not usable as a Samba user (lowercase letters, digits, _ and - only)."
@@ -9832,7 +9790,7 @@ _smb_setup() {
             else printf '  Another folder? (path, Enter = done): '; fi
             read -r f || f=""
             if [[ -z "$f" ]]; then
-                (( first )) && { info "Cancelled. Nothing changed."; return 0; }
+                (( first )) && return 3
                 break
             fi
             if _smb_add_folder "$f"; then first=0; ok "Sharing ${_SMB_NAMES[-1]}"; fi
@@ -9902,7 +9860,7 @@ _smb_manage_password() {
     printf '  New password (Enter = keep, g = generate, or type one): '
     IFS= read -r -s in || in=""
     echo ""
-    [[ -z "$in" ]] && { info "Password kept."; return 0; }
+    [[ -z "$in" ]] && return 3
     if [[ "$in" == g ]]; then
         _SMB_PW=$(_smb_gen_password) || { fail "Could not generate a password (openssl failed)."; return 1; }
     else
@@ -9929,7 +9887,7 @@ _smb_uninstall() {
     echo -e "    ${GREEN}•${NC} $_SMB_DIR/ (login, password, folder list); your files are never touched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete samba || return 0
+    _confirm_delete samba || return 3
     info "Removing samba container..."
     sudo docker rm -f samba > /dev/null 2>&1
     if ! _container_gone samba; then
@@ -9954,11 +9912,8 @@ step_samba() {
         echo -e "  ${BOLD}1)${NC} Set up"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose: " choice
-        case $choice in
-            1) _smb_setup ;;
-            0|*) return ;;
-        esac
+        _menu_choice choice "  Choose: " '1' || return 2
+        _smb_setup
         return
     fi
     _smb_status
@@ -9972,7 +9927,7 @@ step_samba() {
     echo -e "  ${BOLD}7)${NC} ${RED}Uninstall${NC}                 ${DIM}<- remove container, keep $_SMB_DIR${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " choice
+    local choice; _menu_choice choice "  Choose: " '[1-7]' || return 2
     case $choice in
         1) _smb_status ;;
         2) _smb_manage_folders ;;
@@ -9981,7 +9936,6 @@ step_samba() {
         5) info "Stopping...";   _svc_power stop samba    && ok "Stopped."   || { fail "Stop failed.";    return 1; } ;;
         6) info "Restarting..."; _svc_power restart samba && ok "Restarted." || { fail "Restart failed."; return 1; } ;;
         7) _smb_uninstall ;;
-        0|*) return ;;
     esac
 }
 # ── end SMB file sharing ─────────────────────────────

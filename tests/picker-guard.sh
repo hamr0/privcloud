@@ -13,7 +13,7 @@ T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/home/privcloud"
 GREEN=; RED=; YELLOW=; BLUE=; BOLD=; DIM=; NC=
-for f in ok fail info warn _shq _svc_power_body _svc_docker_fn _svc_power_all_body _svc_power _svc_power_all _svc_power_remote \
+for f in ok fail info warn _menu_choice _shq _svc_power_body _svc_docker_fn _svc_power_all_body _svc_power _svc_power_all _svc_power_remote \
          _svc_power_all_remote _compose _compose_up_quiet _env_get _data_defaults _drive_verdict _existing_ancestor _dest_drive_verdict _drive_mount_point _require_data_mount _unified_service_picker _picker_data_guard; do
   extract_fn "$f" "$SRC"; done > "$T/fn.sh"
 grep -E '^_DRIVE_ROOTS=' "$SRC" >> "$T/fn.sh"
@@ -83,8 +83,8 @@ echo "---- sample: Stop All screen ----"; echo "$OUT"; echo "-------------------
 check 3a "Stop All: exactly one confirmation, answered by a single 'y' (the sentinel line is never read)" '[ $RC = 0 ] && [[ "$OUT" == *"REST=SENTINEL"* ]] && [ "$(grep -c "\[y/N\]" <<<"$OUT")" = 1 ] && [[ "$OUT" != *Disconnect* && "$OUT" != *"Stop Syncthing"* && "$OUT" != *Cancelled* ]]'
 check 3b "Stop All: Syncthing skips are printed before the question" 'awk "/Syncthing \(laptop\): not installed - skipped/{a=NR} /Syncthing \(server\): not installed - skipped/{b=NR} /\[y\/N\]/{c=NR} END{exit !(a&&b&&a<c&&b<c)}" <<<"$OUT"'
 check 3c "Stop All: no tailscale command, no _ts_* call; the containers are stopped over one ssh" '! grep -q "TS\|tailscale" "$T/acts.log" && [ "$(grep -c "docker stop\|docker update" "$SSH_LOG")" -ge 1 ] && [[ "$OUT" == *"Tailscale: not touched"* && "$OUT" == *"2 server containers (navidrome, filebrowser)"* ]]'
-: > "$SSH_LOG"; OUT=$(printf 'a\nn\n' | _unified_service_picker stop 2>&1)
-check 3d "Stop All answered n: Cancelled, nothing sent to the server" '[[ "$OUT" == *Cancelled* ]] && ! grep -q "docker stop" "$SSH_LOG"'
+: > "$SSH_LOG"; OUT=$(printf 'a\nn\n' | _unified_service_picker stop 2>&1); RC=$?
+check 3d "Stop All answered n: rc 3 (nothing changed), nothing sent to the server" '[ $RC = 3 ] && ! grep -q "docker stop" "$SSH_LOG"'
 export FINDMNT_SRC=/dev/sdb1; setdata files
 : > "$T/acts.log"; OUT=$(printf 'a\n' | _unified_service_picker restart 2>&1)
 check 3e "Restart All: no question at all, no tailscale" '[[ "$OUT" != *"[y/N]"* ]] && ! grep -q "TS\|tailscale" "$T/acts.log"'

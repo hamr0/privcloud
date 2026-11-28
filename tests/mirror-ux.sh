@@ -41,7 +41,7 @@ LIST="printf 'del.|0|a\\ndel.|0|sub/b\\n'"
 for loc in local sudo; do
   OUT=$(echo n | mp $loc /s /d "$LIST" copy 2>&1); RC=$?
   check 2a-$loc "$loc: explains what is happening before the dry run" '[[ "$OUT" == *"Checking what a mirror would delete"* ]]'
-  check 2b-$loc "$loc: deletion list parsed as before, answer n -> rc 1" '[ $RC = 1 ] && [[ "$(plain "$OUT")" == *"⚠ 2 files would be deleted at /d:"* && "$OUT" == *"    (top level)  1 file"* && "$OUT" == *"    sub/  1 file"* && "$OUT" == *"Cancelled"* ]]'
+  check 2b-$loc "$loc: deletion list parsed as before, answer n -> rc 1" '[ $RC = 1 ] && [[ "$(plain "$OUT")" == *"⚠ 2 files would be deleted at /d:"* && "$OUT" == *"    (top level)  1 file"* && "$OUT" == *"    sub/  1 file"* && "$OUT" != *"Cancelled"* ]]'
   OUT=$(echo y | mp $loc /s /d "$LIST" copy 2>&1); RC=$?
   check 2c-$loc "$loc: answer y -> rc 0" '[ $RC = 0 ]'
   OUT=$(mp $loc /s /d "echo oops; exit 23" copy 2>&1); RC=$?
@@ -105,7 +105,7 @@ check 6a "1500 files: typed-count prompt, no y/N" '[ $RC = 1 ] && [[ "$OUT" == *
 check 6b "prompt is red" '[[ "$(printf "%s\n" 1500 | mp local /s /d "$(gen 1500)" copy 2>&1)" == *"$(printf "${RED}Type 1,500 to delete and copy")"* ]]'
 chk 1500 "$(gen 1500)"; check 6c "exact count accepted -> rc 0" '[ $RC = 0 ]'
 for ans in y yes 1499 1501 ""; do chk "$ans" "$(gen 1500)"
-  check 6d "answer [$ans] cancels" '[ $RC = 1 ] && [[ "$OUT" == *"Cancelled - nothing changed."* ]]'; done
+  check 6d "answer [$ans] cancels" '[ $RC = 1 ] && [[ "$OUT" != *"Cancelled"* ]]'; done
 chk y "$(gen 1000)"; check 6e "exactly $MIRROR_WIPE_MIN files: still the plain y/N" '[ $RC = 0 ] && [[ "$OUT" != *"Type "* ]]'
 chk 1001 "$(gen 1001)"; check 6f "one over the limit: typed count" '[ $RC = 0 ] && [[ "$OUT" == *"Type 1,001 to delete and copy"* ]]'
 chk 1,001 "$(gen 1001)"; check 6f2 "typed count with the comma accepted" '[ $RC = 0 ]'
@@ -149,7 +149,7 @@ trap -p INT
 X
 rm -rf "$T/state"
 RAW=$({ sleep 2; printf '\003'; sleep 2; } | timeout 15 script -qec "bash $T/intr.sh" /dev/null 2>&1; true)
-check 8a "Ctrl-C: 'Cancelled - nothing changed.' and rc 1" '[[ "$RAW" == *"Cancelled - nothing changed."* && "$RAW" == *"RC=1"* && "$RAW" != *"[y/N]"* ]]'
+check 8a "Ctrl-C: rc 1, no duplicate Cancelled line (run_step says Nothing changed)" '[[ "$RAW" != *"Cancelled"* && "$RAW" == *"RC=1"* && "$RAW" != *"[y/N]"* ]]'
 check 8b "Ctrl-C: the dry run is killed and no list file is left" '! pgrep -f "sleep 31.7" >/dev/null && [ -z "$(ls "$T/state/federver"/*.txt 2>/dev/null)" ]'
 check 8c "Ctrl-C: the caller's own INT trap is restored" '[[ "$RAW" == *"trap -- '"'"'echo OLDTRAP'"'"' SIGINT"* ]]'
 
@@ -268,7 +268,7 @@ check 12b "no terminal: no 'Checked mirror in' line" '[[ "$OUT" != *"Checked mir
 ssh() { return 255; }
 for case in "local $D" "server $D" "server $T/none" ""; do
   errexit_here mp local /s "$D" "$L10" copy $case < <(echo n)
-  check "13-${case%% *}" "errexit ($case): preview reaches the question and the answer n cancels (rc 1), totals printed" '[ $RC = 1 ] && [[ "$OUT" == *"To delete:  4 files"* && "$OUT" == *"To copy:"* && "$OUT" == *"Cancelled"* ]]'
+  check "13-${case%% *}" "errexit ($case): preview reaches the question and the answer n cancels (rc 1), totals printed" '[ $RC = 1 ] && [[ "$OUT" == *"To delete:  4 files"* && "$OUT" == *"To copy:"* && "$OUT" != *"Cancelled"* ]]'
 done
 unset -f ssh
 

@@ -61,7 +61,7 @@ privcloud eliminates all of it. One command runs a full photo server on your own
 
 ## How it runs
 
-**One tool, `federver`** — a dedicated always-on machine (the server) running Immich + music + file management + monitoring + remote access, managed from your laptop. `federver` handles everything from a fresh Fedora install, Immich included (**i** → Manage Immich). Needs a mini PC, Fedora XFCE, and a monitor + keyboard for the very first step (headless after that). There is no separate `privcloud` command any more.
+**One tool, `federver`** — a dedicated always-on machine (the server) running Immich + music + file management + monitoring + remote access, managed from your laptop. `federver` handles everything from a fresh Fedora install, Immich included (`federver` → **9**, Manage Immich). Needs a mini PC, Fedora XFCE, and a monitor + keyboard for the very first step (headless after that). Your laptop must be Linux: its halves of Tailscale and Syncthing install with `dnf`, so on another distro you install those two by hand. There is no separate `privcloud` command any more.
 
 ---
 
@@ -119,7 +119,7 @@ Every item runs on the server (federver connects over SSH for you), on a cleared
   s)  Status   p)  Power   r)  Reset password   a)  Run all (3-7)   0)  Exit
 ```
 
-**Wizard exits:** inside any option, press `0` in a numbered menu or type `q` at a text prompt to drop back to this main menu. No need for Ctrl+C.
+**Using the menus:** in any numbered menu, `0` or just Enter goes back (straight to the previous menu, no banner), and a typo prints `Invalid choice.` and asks again. Type `q` at a text prompt to back out. If you back out partway through an action (`q`, `n` at a confirm, or Enter to keep the current value), it shows a dim `– Nothing changed` instead of `DONE`. Prompts that show a default (`default: 1`, `Enter keeps…`) keep it: Enter takes the default there, it is not Back. No need for Ctrl+C. After an action runs you get `✓ … — DONE` (or `✗ … — FAILED`) and a Press Enter.
 
 **Uninstalls are verified.** Every Uninstall (Syncthing, Tailscale, AdGuard, WireGuard, remote desktop, file sharing) asks `Type "<name>" to confirm deletion` (blank cancels) and prints "removed" only after checking the end state: the container or package is really gone and the firewall ports are really closed. If anything is left it says so in red and the step shows FAILED instead of DONE.
 
@@ -157,7 +157,7 @@ cd privcloud
 ./setup.sh
 ```
 
-Pick **i** (Manage Immich), then `Install` (checks Docker, images, storage config), then `Start`.
+Pick **9** (Manage Immich), then `Install` (checks Docker, images, storage config), then `Start`.
 
 Install and Update never edit `docker-compose.yml` (the repo's copy stays exactly as committed, so `git status` stays clean and later updates pull cleanly). The two Immich data mounts carry the `:Z` label in the committed file: with SELinux Enforcing it relabels them, with SELinux off Docker ignores it. Status only checks the labels are still there when SELinux is Enforcing.
 
@@ -239,6 +239,7 @@ Each API key is tied to the account that created it. When using `federver` → 9
 
 A few things about how Upload photos works:
 
+- **The API key is checked first.** The key is tested against Immich before anything is uploaded: `401` means the key is not on this server (deleted, mistyped or from another server), `403` means it lacks permissions. Create a key under Account Settings → API Keys → New API Key with **All** permissions (the secret is shown only once). A working key is remembered in `~/.config/federver/immich-api-key` (owner-only); next time press Enter to keep it, or paste a new one. A saved key that Immich now rejects is dropped with a prompt for a new one.
 - **It runs on the server and reads server-local folders.** Give it a path that exists on the server (e.g. `/mnt/federver/data/amr-pics`), not a path on your laptop.
 - **It copies, never moves.** Your originals are left untouched; Immich keeps its own copy under its storage location. The data ends up stored twice, and the source drive and Immich's drive may differ — make sure the Immich drive has room.
 - **Albums or flat (asked after the path):** pick **Albums** to turn each subfolder into its own album (named after the folder), or **Flat** to drop everything into the timeline.
@@ -271,7 +272,7 @@ The script extracts zips, matches each photo to its JSON sidecar, writes dates a
 federver → 9 → Upload photos
 ```
 
-Enter your API key (from http://localhost:2283 → Account Settings → API Keys) and the path to the extracted photos. When asked **Albums or Flat**, pick **Flat** — a Takeout export is usually one big dump rather than album folders (choose **Albums** only if you sorted the export into folders you want to keep).
+Enter your API key (from http://localhost:2283 → Account Settings → API Keys; Enter keeps the saved one) and the path to the extracted photos. When asked **Albums or Flat**, pick **Flat** — a Takeout export is usually one big dump rather than album folders (choose **Albums** only if you sorted the export into folders you want to keep).
 
 ### What gets fixed
 
@@ -467,9 +468,17 @@ Expect ~20-30% overhead on top of your original library for thumbnails and previ
 federver → 9   (the Backup items)
 ```
 
-The Manage Immich menu groups the one-time backup and the four scheduled actions under their own subheaders:
+The Manage Immich menu is grouped under the subheaders Immich, Photos, Backup - One-time and Backup - Scheduled:
 
 ```
+  ── Immich ──
+  1)  Status                      ← containers, storage, recent errors
+  2)  Update                      ← pull new Immich images, apply
+  3)  Install                     ← check Docker, first-time config, pull images
+  4)  Config                      ← change the photo storage location
+  ── Photos ──
+  5)  Upload photos               ← bulk-upload a folder on the server (Immich CLI)
+  6)  Fix Google Photos metadata  ← Takeout export: dates and GPS
   ── Backup - One-time ──
   7)  Back up now                 ← copy photos + database to a drive now
   ── Backup - Scheduled ──
@@ -477,15 +486,17 @@ The Manage Immich menu groups the one-time backup and the four scheduled actions
   9)  Status                      ← schedule, next/last run, recent runs
   10) Run now                     ← start a backup in the background
   11) Remove                      ← delete the schedule (keeps files)
+  0)  Back
+  Start / Stop / Restart: federver → 7 (Manage services)
 ```
 
 **Neither stops the server** — your photos stay online the whole time. Photos are copied live, and the database is dumped while it runs (a consistent snapshot).
 
-**One-time** then asks *what* to back up — **Both** (default), **Photos only**, or **Database only** — and a destination (if a schedule exists, Enter keeps its destination, so the library is copied once, not twice). For photos it asks the one copy-mode question used everywhere in federver: Enter = **append only** (keep everything on the backup), or type `delete` for a **mirror** (exact copy, removes files deleted from source). A mirror is held to the same safety as a sync: it is refused when the photo source is empty, missing or on a drive that is not mounted, it previews what it would delete (grouped by top-level folder, full list in a file), and a big deletion needs the exact count typed. The backup script refuses a mirror on its own too, even if called by hand. Incremental after the first run. (This is the *Immich* one-time backup — distinct from the generic rsync at `federver` → 16 → 4.)
+**One-time** then asks *what* to back up — **Both** (default), **Photos only**, or **Database only** — and a destination (if a schedule exists, Enter keeps its destination, so the library is copied once, not twice). For photos it asks the one copy-mode question used everywhere in federver: Enter = **append only** (keep everything on the backup), or type `delete` for a **mirror** (exact copy, removes files deleted from source). A mirror is held to the same safety as a sync: it is refused when the photo source is empty, missing or on a drive that is not mounted, it previews what it would delete (grouped by top-level folder, full list in a file), and a big deletion needs the exact count typed. The backup script refuses a mirror on its own too, even if called by hand. Incremental after the first run. When it finishes you get a result screen: `✓ Backup complete - HH:MM, took Ns`, then `Saved to` (the `immich/` folder), `Photos` (size and what was added or already up to date), `Database` (the dump's file name and size), `Settings` (`.env copied`) and `How to restore: customer guide → "Restore Immich"`. (This is the *Immich* one-time backup — distinct from the generic rsync at `federver` → 16 → 4.)
 
 **One backup, one script.** One-time and scheduled run the *same* script (`/usr/local/bin/immich-backup.sh`; `--once --dest <dir> --scope photos|db|both [--mirror]` is the one-time form), so they write the same layout and skip the same regenerable folders. Under the destination, both put everything in `<dest>/immich/`: `photos/` (originals), `db/` (`immich-db-*.sql.gz`, owner-only; `db/postgres/` when Immich was stopped and the data directory was copied), and for one-time also `immich/.env` (so a restore knows the database password). Older one-time backups were written to `<dest>/privcloud-backup/`; when the destination still has that folder, the one-time backup tells you it is the old layout — it is never deleted for you, remove it by hand once you have checked the new `immich/` folder. A destination under `/mnt`, `/media` or `/run/media` must be on a mounted drive (the folder it sits in is checked, so a not-yet-created subfolder of a mounted drive is fine): with the drive unplugged, both the scheduled and the one-time backup refuse with `Backup SKIPPED - destination <dir> is not on a mounted drive`, write nothing, and Status shows that reason — they never fill the system disk.
 
-**Backup - Scheduled → Set up** creates an automatic backup (daily at 3am, keep 7 days; or weekly, keep 3 weeks) that runs the *same* schedule as `federver` → 16 → 5 (one source of truth, no double-runs), backs up database + photos every run, catches up if the server was off, and retries on failure. It defaults the destination to the destination already configured in the installed schedule (so pressing Enter when re-running Set up keeps it and never repoints the job at a fresh, empty folder), and only on a first setup to an external/USB drive; it warns if you point it at the same drive as your photos (a single disk failure would lose both). Right after setup it offers to **run the first backup now** so you can confirm it works instead of waiting for the next scheduled time. Set up generates the script fresh every time (nothing is patched in place, so any destination path works) and writes the settings the script needs to `/etc/immich-backup.conf` (destination, retention, repo path — readable by everyone, no secrets). The photo location is read from your `.env` at every run, so moving the photos (`federver` → 9 → Config) needs no re-Set-up. If **Status** says `outdated - run Set up again`, the installed script is from before this layout: it keeps running as it was, and Set up (Enter keeps the destination) upgrades it. **Status** shows *your Immich backup* — schedule, next run, and a recent-runs history — in the **same table layout** as `federver` → 16 → 1 (and points you there for everything else scheduled on the server), whether the backup runs as a systemd timer or a root cron job. **Remove** first lists exactly what it will delete (the timer and its cadence, the service, the script, and any legacy cron line) — there's only one Immich backup schedule, so this is a confirmation, not a chooser — then deletes the schedule while keeping your backup files.
+**Backup - Scheduled → Set up** creates an automatic backup (daily at 3am, keep 7 days; or weekly, keep 3 weeks) that runs the *same* schedule as `federver` → 16 → 5 (one source of truth, no double-runs), backs up database + photos every run, catches up if the server was off, and retries on failure. It defaults the destination to the destination already configured in the installed schedule (so pressing Enter when re-running Set up keeps it and never repoints the job at a fresh, empty folder), and only on a first setup to an external/USB drive; it warns if you point it at the same drive as your photos (a single disk failure would lose both). Right after setup it offers to **run the first backup now** so you can confirm it works instead of waiting for the next scheduled time; it waits with a live `Running the first backup… 1m 05s` ticker and then shows the same result screen (Ctrl-C only stops the waiting, the backup keeps running; its result is under `federver` → 9 → 9). Set up generates the script fresh every time (nothing is patched in place, so any destination path works) and writes the settings the script needs to `/etc/immich-backup.conf` (destination, retention, repo path — readable by everyone, no secrets). The photo location is read from your `.env` at every run, so moving the photos (`federver` → 9 → Config) needs no re-Set-up. If **Status** says `outdated - run Set up again`, the installed script is from before this layout: it keeps running as it was, and Set up (Enter keeps the destination) upgrades it. **Status** shows *your Immich backup* — schedule (short form, e.g. `weekly Sun 03:00` or `daily 03:00`), next run (`next: 2026-11-29 03:00`, always `YYYY-MM-DD HH:MM`), and a recent-runs history — in the **same table layout** as `federver` → 16 → 1 (and points you there for everything else scheduled on the server), whether the backup runs as a systemd timer or a root cron job. **Remove** first lists exactly what it will delete (the timer and its cadence, the service, the script, and any legacy cron line) — there's only one Immich backup schedule, so this is a confirmation, not a chooser — then deletes the schedule while keeping your backup files.
 
 > **Tip:** an external/USB drive is the point — a backup on the same disk as your photos dies with that disk.
 
@@ -686,10 +697,9 @@ If you run `federver` on the server by mistake, it shows a reduced menu with onl
 - **6:** Manage firewall → 4 (Apply defaults) — opens service ports locally, trusts Tailscale
 - **7:** Manage services — **autostart follows your last action**, for every container (compose services and the standalone AdGuard, Syncthing and Samba alike), one container or All: **Stop** turns autostart off and stops it, so it stays down after a reboot; **Start** and **Restart** both turn autostart on and run it, so a container you stopped earlier and then restarted comes back after a reboot too. Each action reads the container's state and restart policy back and reports a failure (container missing, Docker down, a step refused) instead of saying "complete". Status marks a stopped container whose autostart is off as `stopped (autostart off)`, so a deliberate stop is visible before you reboot. If sudo is refused (wrong password, not allowed) the action says `sudo failed (wrong password or not allowed) - nothing changed` and stops; it no longer blames Docker (`docker is not reachable` now means Docker really cannot be queried).
 - **7:** Manage services → 6 (Deploy / redeploy) — asks for base data path, starts all services. Shows setup instructions for each service.
-- **8:** Backups — daily Immich DB dump at 3am
-- **9:** Log rotation — limits Docker logs to 10MB per container
-- **10:** Manage Tailscale → install — create account at login.tailscale.com first, then approve the server. Install Tailscale on phone/laptop with same account.
-- **13:** Manage storage → 2 (Mount USB drive) — plug in first, pick the partition (ignore nvme). Or skip: data lives on the internal drive.
+- **9 / 16:** Immich backup — see [Backup and restore](#backup-and-restore). Log rotation (Docker logs capped at 10MB per container) is installed by Deploy above.
+- **8:** Manage Tailscale → install — create account at login.tailscale.com first, then approve the server. Install Tailscale on phone/laptop with same account.
+- **12:** Manage storage → 2 (Mount USB drive) — plug in first, pick the partition (ignore nvme). Or skip: data lives on the internal drive.
 
 ### Dry-run mode
 
@@ -847,7 +857,7 @@ WireGuard routes ALL your device traffic through the server. Unlike Tailscale (w
 
 ### Setup
 
-Run `federver` → **11**. The script:
+Run `federver` → **10**. The script:
 
 1. Installs WireGuard and generates server keys
 2. Asks how many devices (phone, laptop, etc.)
@@ -858,23 +868,25 @@ Run `federver` → **11**. The script:
 
 **Laptop (Linux):**
 1. Get `fedvpn` from the server: `scp <user>@<server-ip>:~/privcloud/fedvpn /tmp/fedvpn && sudo cp /tmp/fedvpn /usr/local/bin/fedvpn && sudo chmod +x /usr/local/bin/fedvpn`
-2. Get config: `federver` → **11** → **2** (show peer config) on server, copy it
+2. Get config: `federver` → **10** → **3** (show peer config) on server, copy it
 3. Run `fedvpn` → **1** (setup) → paste config → Ctrl+D
 4. Connect: `fedvpn` → **2** or `fedvpn start`
 5. Disconnect: `fedvpn` → **3** or `fedvpn stop`
 
-**iPhone/Android:** Install "WireGuard" from App Store / Play Store. Get QR from `federver` → **11** → **2** on server.
+**iPhone/Android:** Install "WireGuard" from App Store / Play Store. Get QR from `federver` → **10** → **3** on server.
 
-**Mac:** Install WireGuard (`brew install wireguard-tools` or App Store). Get config from `federver` → **11** → **2**, save to file, import.
+**Mac:** Install WireGuard (`brew install wireguard-tools` or App Store). Get config from `federver` → **10** → **3**, save to file, import.
 
 ### Managing peers
 
-Run `federver` → **11** again. It detects WireGuard is already installed and offers:
+Run `federver` → **10** again. It detects WireGuard is already installed and offers:
 
-1. **Add new peer** — generates keys, shows device-specific instructions (phone QR, Linux/Mac config)
-2. **Show peer config** — retrieve an existing peer's config (to set up a new device or re-paste)
-3. **Remove peer** — revoke a lost/retired device. Lists current peers, pick a number, confirms, deletes the `[Peer]` block from `wg0.conf` and the client `.conf` file, then hot-reloads without dropping other peers' connections.
-4. **Reinstall** — regenerates all keys (existing peers stop working)
+1. **Status** — interface state, peer handshakes, transfer
+2. **Add new peer** — generates keys, shows device-specific instructions (phone QR, Linux/Mac config)
+3. **Show peer config** — retrieve an existing peer's config (to set up a new device or re-paste)
+4. **Remove peer** — revoke a lost/retired device. Lists current peers, pick a number, confirms, deletes the `[Peer]` block from `wg0.conf` and the client `.conf` file, then hot-reloads without dropping other peers' connections.
+5. **Reinstall** — regenerates all keys (existing peers stop working)
+6. **Uninstall** — removes wg-quick and the package (typed-name confirm; configs kept at `/etc/wireguard`)
 
 Adding and removing peers uses `wg syncconf` for a live reload, so other connected devices stay up.
 
@@ -919,7 +931,7 @@ Network-wide DNS ad and tracker blocker. Runs in Docker on the server, catches a
 
 ### Install
 
-`federver` → **12**.
+`federver` → **11**.
 
 The step flow:
 
@@ -1018,7 +1030,7 @@ Not the tool for: photo backup (use Immich), music library (use Navidrome), or o
 
 ### Install
 
-`federver` → **14**. Run from the laptop — the step installs and configures *both sides in one shot*:
+`federver` → **13**. Run from the laptop — the step installs and configures *both sides in one shot*:
 
 **Laptop side (automatic):**
 1. `sudo dnf install -y syncthing` if it's not already there
@@ -1138,13 +1150,13 @@ When run directly on the server, option 13 opens a server-only submenu instead.
 
 ## Manage sync
 
-`federver` → **14** (from laptop, exit SSH first). One-shot file transfers, scheduled sync jobs, and ad-hoc backups between laptop and server via rsync over SSH.
+`federver` → **16** (from laptop, exit SSH first). One-shot file transfers, scheduled sync jobs, and ad-hoc backups between laptop and server via rsync over SSH.
 
 ### What it does
 
-Menu is organised by category — `Status` spans everything, then a `Sync` section (rsync between laptop and server), a `Backup` section (one-time + scheduled Immich DB dump), and `Monitor` (disk-space heartbeat). Deleting a job lives under `Sync → Edit job` (pick the job, option 5).
+Menu is organised by category — `Status` spans everything, then a `Sync` section (rsync between laptop and server), a `Backup` section (one-time + scheduled Immich DB dump), and `Monitor` (disk-space heartbeat). Deleting a job lives under `Sync → Edit job` (pick the job, option 5); there is no separate Delete item. The menu reads: `1) Status`, then `── Sync ──` (`2) New`, `3) Edit job`), `── Backup ──` (`4) One-time`, `5) Immich (scheduled)`), `── Monitor ──` (`6) Disk space`), `0) Back`.
 
-- **Sync → New** (option 2) — upload or download files and directories between laptop and server. Accepts files and directories, strips quotes and trailing slashes. When the source is a folder it asks in plain words whether to copy **the whole folder** or **only its contents**, then previews the exact result as a directory tree — so you confirm by *seeing* where files land, not by reasoning about trailing slashes. Exit any step with `0` in menus or `q` in text prompts (no Ctrl+C needed), 3-attempt retry on invalid input. At the end you choose: run now or schedule as a recurring job. **Copy mode:** after the folder question it asks `Deleted at source -> also delete at destination?`. Enter = append only (nothing at the destination is ever deleted - the default). Typing the exact word `delete` makes it a **mirror** (`rsync --delete`): a source guard first refuses a source that is missing, empty or on a drive that isn't mounted (so an unplugged USB drive can't wipe the destination), then a dry run shows `N files would be deleted` (plus `(+ N empty folders)` when empty folders go too; if only empty folders would go it says `N empty folders would be removed`) while the dry run scans, the progress line counts what rsync has found so far (`42s · 120,431 to delete · 3,210 to copy so far`; Ctrl-C stops it and changes nothing). The full list goes to a private file under `${XDG_STATE_HOME:-~/.local/state}/federver/mirror-preview-<date>.txt` (newest 5 kept; its path is printed as `Full list:`), and the screen shows the deletions **grouped by top-level folder** - the five biggest with counts, `... and N more folders`, and `← whole folder deleted` where a folder goes entirely. A one-time copy asks **one** question, after its `From / To / Mode: mirror` summary box (the preview above is printed before the box): an append copy asks `Proceed? [y/N]`; a mirror with deletions asks `Delete these N files and copy? [y/N]` instead (Enter cancels, nothing changes); a mirror with nothing to delete asks `Proceed? [y/N]`. If a whole folder would be deleted, or more than 1000 files, the y/N is replaced by typing the exact number (`Type 1354744 to delete and copy, Enter = cancel:`); anything else cancels. Keys typed ahead during the scan are discarded, so a stray Enter can't answer the question. Scheduling a mirror asks `Save this job as mirror? [y/N]` once, at creation; every scheduled run repeats the guard and, if the source is empty or unmounted, skips that run and logs `SKIPPED` instead of deleting. A scheduled run also has an **unattended cap**, because nobody is there to type the count: if a run would delete more than 1000 files, or a whole top-level folder (the same rule as the typed-count question above), it deletes nothing, copies nothing, and logs `SKIPPED <name> - would delete N files (over the mirror limit), nothing deleted`; Status shows it as `last: skipped (...)`. To apply such a deletion on purpose, run it once by hand with the one-time copy (option 4, mirror, typed count). The first run right after you create the job is not capped, because you just confirmed that preview.
+- **Sync → New** (option 2) — upload or download files and directories between laptop and server. Accepts files and directories, strips quotes and trailing slashes. When the source is a folder it asks in plain words whether to copy **the whole folder** or **only its contents**, then previews the exact result as a directory tree — so you confirm by *seeing* where files land, not by reasoning about trailing slashes. Exit any step with `0` or Enter in menus or `q` in text prompts (no Ctrl+C needed); a mistyped menu choice is asked again, and a mistyped path gets three tries. At the end you choose: run now or schedule as a recurring job. **Copy mode:** after the folder question it asks `Deleted at source -> also delete at destination?`. Enter = append only (nothing at the destination is ever deleted - the default). Typing the exact word `delete` makes it a **mirror** (`rsync --delete`): a source guard first refuses a source that is missing, empty or on a drive that isn't mounted (so an unplugged USB drive can't wipe the destination), then a dry run shows `N files would be deleted` (plus `(+ N empty folders)` when empty folders go too; if only empty folders would go it says `N empty folders would be removed`) while the dry run scans, the progress line counts what rsync has found so far (`42s · 120,431 to delete · 3,210 to copy so far`; Ctrl-C stops it and changes nothing). The full list goes to a private file under `${XDG_STATE_HOME:-~/.local/state}/federver/mirror-preview-<date>.txt` (newest 5 kept; its path is printed as `Full list:`), and the screen shows the deletions **grouped by top-level folder** - the five biggest with counts, `... and N more folders`, and `← whole folder deleted` where a folder goes entirely. A one-time copy asks **one** question, after its `From / To / Mode: mirror` summary box (the preview above is printed before the box): an append copy asks `Proceed? [y/N]`; a mirror with deletions asks `Delete these N files and copy? [y/N]` instead (Enter cancels, nothing changes); a mirror with nothing to delete asks `Proceed? [y/N]`. If a whole folder would be deleted, or more than 1000 files, the y/N is replaced by typing the exact number (`Type 1354744 to delete and copy, Enter = cancel:`); anything else cancels. Keys typed ahead during the scan are discarded, so a stray Enter can't answer the question. Scheduling a mirror asks `Save this job as mirror? [y/N]` once, at creation; every scheduled run repeats the guard and, if the source is empty or unmounted, skips that run and logs `SKIPPED` instead of deleting. A scheduled run also has an **unattended cap**, because nobody is there to type the count: if a run would delete more than 1000 files, or a whole top-level folder (the same rule as the typed-count question above), it deletes nothing, copies nothing, and logs `SKIPPED <name> - would delete N files (over the mirror limit), nothing deleted`; Status shows it as `last: skipped (...)`. To apply such a deletion on purpose, run it once by hand with the one-time copy (option 4, mirror, typed count). The first run right after you create the job is not capped, because you just confirmed that preview.
 - **Delete files** (option 2 → 3) — remove files on the laptop or server side.
 - **Backup → One-time** (option 4) — ad-hoc rsync that runs once and leaves nothing behind: no cron entry, no timer, no saved script. Pick a direction:
   - **Upload** — laptop → server
@@ -1159,7 +1171,7 @@ Menu is organised by category — `Status` spans everything, then a `Sync` secti
   **Job names** use only `a-z`, `0-9`, `-` and `_`: a folder called `Photos.2024` is offered as `photos-2024`; typing a name with any other character (say `my.photos`) is refused with the character named, and a name already in use is refused rather than overwritten.
   **Jobs from older versions** were self-contained scripts. The first time you open Status they are converted automatically: one line per job (`Converted 'photos' to a launcher (old script kept as ~/.local/bin/sync-photos.sh.bak).`). Only jobs where everything lines up are converted; a script that was edited by hand or does something this tool never wrote (`nice rsync ...`, two rsync lines, extra rsync flags, a missing header line) is left exactly as it is and its Status row says `cannot convert: <reason>` with the script's path, so you can recreate that job (Delete, then Sync → New). It keeps running as before in the meantime; only Change copy mode is unavailable for it.
 - **Sync → Edit job** (option 3) — pick an existing job and: change its schedule (switches freely between cron and timer), pause / resume (toggles based on current state), run now, view the last 30 lines of the log, or delete, or **Change copy mode** (option 6: append or mirror, asking the same question with the same guard, preview and confirm, then updating the job's record; the job's current mode is shown in its header). Delete removes the launcher, the record and the log (an old script's `.bak` is kept). Renames: delete and recreate.
-- **Status** (option 1) — unified table showing server cron jobs (immich-backup, disk-check) alongside your laptop sync jobs (both cron and timer), with schedule, English translation, type, **copy mode** (`mirror` in red = deletes at the destination, `append` = never deletes; the Immich backup row is always `append`), the **last result** (`last: ok`, `last: ok (some files vanished)`, `last: failed (exit N)`, or yellow `last: skipped (<reason>)` when a mirror was held back - `source missing`, `source empty`, `drive not mounted`, `could not check source`, or `would delete N files (over the mirror limit)`; the Last runs table below uses the same wording), and status. Spans all categories. It first asks for the **server sudo password** (once, to read root's crontab; typed hidden, sent over SSH to `sudo -S`, never on a command line). The schedule shown is the real one: a script that exists with no cron line shows `not scheduled  reinstall via 14 → 7` (or `14 → 6`), and if the crontab could not be read (wrong password, unreachable) it shows `schedule unknown` rather than guessing. disk-check's Last run comes from `/var/log/disk-check.last` and reads `✓ ok`, `⚠ <alert message>`, or `⚠ stale (last <time>)` when the last run is more than 12 minutes old (the job runs every 5); an install from before this file existed shows `no run recorded (reinstall via 14 → 7)`.
+- **Status** (option 1) — unified table showing server cron jobs (immich-backup, disk-check) alongside your laptop sync jobs (both cron and timer), with schedule, English translation, type, **copy mode** (`mirror` in red = deletes at the destination, `append` = never deletes; the Immich backup row is always `append`), the **last result** (`last: ok`, `last: ok (some files vanished)`, `last: failed (exit N)`, or yellow `last: skipped (<reason>)` when a mirror was held back - `source missing`, `source empty`, `drive not mounted`, `could not check source`, or `would delete N files (over the mirror limit)`; the Last runs table below uses the same wording), and status. Spans all categories. It first asks for the **server sudo password** (once, to read root's crontab; typed hidden, sent over SSH to `sudo -S`, never on a command line). The schedule shown is the real one: a script that exists with no cron line shows `not scheduled  reinstall via 16 → 2` (or `16 → 5` for the Immich backup), and if the crontab could not be read (wrong password, unreachable) it shows `schedule unknown` rather than guessing. disk-check's Last run comes from `/var/log/disk-check.last` and reads `✓ ok`, `⚠ <alert message>`, or `⚠ stale (last <time>)` when the last run is more than 12 minutes old (the job runs every 5); an install from before this file existed shows `no run recorded (reinstall via 14 → 7)`.
 
 ### When to use it vs Syncthing
 
@@ -1323,7 +1335,7 @@ Use the server's local IP, not `localhost` (Uptime Kuma runs in Docker).
 | Check disk space | `df -h` | Monthly |
 | Check disk alerts | `cat /var/log/disk-check.last` (last run), `cat /var/log/disk-check.log` (alert history) | After alerts |
 | Check backup logs | `cat /var/log/immich-backup.log` | After issues |
-| Manage sync and backups | `federver` → **14** (from laptop) | As needed |
+| Manage sync and backups | `federver` → **16** (from laptop) | As needed |
 
 ### Kernel updates
 
@@ -1343,7 +1355,7 @@ sudo systemctl reboot
 
 # 4. After it comes back, verify
 uname -r                    # should show the new version
-federver                    # → i → Status: containers back up?
+federver                    # → 9 → Status: containers back up?
 federver                    # → s, for full status
 ```
 
@@ -1457,7 +1469,7 @@ If music, files, or media folders look empty after a reboot, the USB drive is mo
 
 1. Check: `mountpoint /mnt/data` — if it says "is not a mountpoint", that's the issue
 2. Confirm the drive is plugged in: `lsblk -f` — look for your data partition
-3. Open `federver` → **11 → 1** (Storage → Status) — if your fstab has old options, accept the in-place repair prompt; otherwise run `sudo mount -a` and verify
+3. Open `federver` → **12 → 1** (Storage → Status) — if your fstab has old options, accept the in-place repair prompt; otherwise run `sudo mount -a` and verify
 
 Pre-v0.5.1 fstab entries used `defaults,nofail`, which silently skipped the mount on USB enumeration races and never retried. v0.5.1+ uses `x-systemd.automount` so first access remounts the drive.
 
@@ -1471,7 +1483,7 @@ If services aren't running: `cd ~/privcloud && docker compose up -d`, then check
 
 ## Managing storage
 
-`federver` → **13** opens the storage sub-menu:
+`federver` → **12** opens the storage sub-menu:
 
 ```
 1) Status                     <- drives, mounts, paths
@@ -1488,7 +1500,7 @@ If services aren't running: `cd ~/privcloud && docker compose up -d`, then check
 ### Mounting a USB drive
 
 1. Plug in the USB drive
-2. `federver` → **13** → **2**
+2. `federver` → **12** → **2**
 3. Select the USB partition (auto-detected, internal drives filtered out)
 4. Choose mount point (default: `/mnt/data`)
 
@@ -1498,16 +1510,16 @@ The drive is added to `/etc/fstab` with `x-systemd.automount` so it mounts on fi
 
 If you want to move music to a USB drive:
 
-1. Mount the USB: `federver` → **13** → **2**
+1. Mount the USB: `federver` → **12** → **2**
 2. Move files: `rsync -avh --progress /old/music/path/ /mnt/data/media/My\ Music/`
-3. Change location: `federver` → **13** → **4** → enter `/mnt/data/media/My Music`
+3. Change location: `federver` → **12** → **4** → enter `/mnt/data/media/My Music`
 
 This updates `.env` and redeploys Navidrome automatically.
 
 ### Changing FileBrowser location
 
 1. Move files if needed: `rsync -avh --progress /old/data/ /new/data/`
-2. Change location: `federver` → **13** → **5** → enter new path
+2. Change location: `federver` → **12** → **5** → enter new path
 
 This updates `.env` and redeploys FileBrowser automatically.
 
@@ -1515,7 +1527,7 @@ This updates `.env` and redeploys FileBrowser automatically.
 
 1. Stop Immich: `federver` → 7 → 3 (Stop)
 2. Move files: `sudo rsync -ah --progress /old/immich/ /new/immich/`
-3. Change location: `federver` → **13** → **6** → enter `/new/immich`
+3. Change location: `federver` → **12** → **6** → enter `/new/immich`
 4. Verify: `federver` → 9 → Status
 
 **Important:** the Postgres database password is baked in when first created. If you copy the database directory, keep the same `DB_PASSWORD` in `.env`. Changing it will cause `password authentication failed`.
@@ -1523,7 +1535,7 @@ This updates `.env` and redeploys FileBrowser automatically.
 ### Unmounting a USB drive
 
 1. Stop services using the drive first
-2. `federver` → **13** → **3**
+2. `federver` → **12** → **3**
 3. Select the USB to unmount
 4. Safe to unplug after confirmation
 
@@ -1545,25 +1557,25 @@ This updates `.env` and redeploys FileBrowser automatically.
 | Task | Command |
 |------|---------|
 | Server status | `federver` → **s** |
-| Immich management | `federver` → **i** |
+| Immich management | `federver` → **9** |
 | Upload media/files | FileBrowser → `http://federver:8080` (user `admin`, password: `cat ~/.privcloud/filebrowser.pass`) |
-| Manage storage | `federver` → **13** (mount USB, change paths) |
+| Manage storage | `federver` → **12** (mount USB, change paths) |
 | VPN connect/disconnect | `fedvpn start` / `fedvpn stop` (laptop) |
-| Show WireGuard peer config | `federver` → **9** → **2** (server) |
-| Remove WireGuard peer | `federver` → **9** → **3** (server) |
+| Show WireGuard peer config | `federver` → **10** → **3** (server) |
+| Remove WireGuard peer | `federver` → **10** → **4** (server) |
 | AdGuard dashboard | `http://federver` (Query Log tab shows live blocking) |
 | Syncthing dashboard | `http://federver:8384` (server) or `http://localhost:8384` (laptop) |
-| Show Syncthing Device ID | `federver` → **12** → **2** |
+| Show Syncthing Device ID | `federver` → **13** → **2** |
 | Check containers | `docker ps` |
 | View logs | `docker logs <container>` |
-| Update Immich | `federver` → **i** → Update |
+| Update Immich | `federver` → **9** → Update |
 | Update all containers | `docker compose pull && docker compose up -d` |
 | Update system | `sudo dnf upgrade` |
 | Remote desktop | RDP client → server IP port 3389 |
-| Backup | `federver` → **i** → Backup, or `sudo systemctl start immich-backup.service` |
-| Schedule backup | `federver` → **14** → **6** (Manage Immich backup) |
+| Backup | `federver` → **9** → Backup, or `sudo systemctl start immich-backup.service` |
+| Schedule backup | `federver` → **16** → **5** (scheduled Immich backup) |
 | Disk alerts | `cat /var/log/disk-check.last` / `disk-check.log` or Uptime Kuma dashboard |
-| Backup to pass | `federver` → **15** (from laptop) |
+| Backup to pass | `federver` → **17** (from laptop) |
 | Reset password | `federver` → **r** (FileBrowser, Immich, Navidrome, Uptime Kuma) |
 | Shutdown | `federver` → **p** |
 

@@ -15,7 +15,7 @@ mkdir -p "$T/bin" "$T/home/.local/bin" "$T/home/.local/share/sync-jobs" "$T/en"
 BOLD=; DIM=; RED=; GREEN=; YELLOW=; BLUE=; NC=
 
 # Every function the sync-job code may be made of (a name missing from this copy is skipped).
-{ for f in ok fail info warn ssh _shq _tcp_open _is_server _pick_server_endpoint _resolve_server_endpoint \
+{ for f in ok fail info warn ssh _shq _menu_choice _tcp_open _is_server _pick_server_endpoint _resolve_server_endpoint \
            _cron_cmd _cron_get _cron_drop _cron_set _cron_add_sync _cron_remove_line _cron_replace_line _cron_to_english _sched_text _when_short \
            _drive_verdict _existing_ancestor _dest_drive_verdict _drive_mount_point _dest_check _require_dest_drive _mirror_guard _mirror_refuse _mirror_flush _mirror_ask _mirror_banner _mirror_dry_cmd _rsync_with \
            _mirror_scan _mirror_wipe_sized _mirror_preview _mirror_measure _size_h _commas _tick _mirror_delete_q _mirror_confirm _mirror_gate _src_size _confirm_delete \
@@ -145,7 +145,7 @@ check 2a "Edit job -> Delete: cron line, script and log of that job are gone" '!
 check 2b "the other job is untouched" 'grep -q "sync-d2.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d2)" ] && [ -e "$(LOGF d2)" ]'
 mk; mkjob d1 >/dev/null
 run "1\n5\n\n" _sync_edit_job
-check 2c "blank confirmation cancels: nothing removed" 'grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d1)" ] && [[ "$OUT" == *"Nothing deleted"* ]]'
+check 2c "blank confirmation cancels: nothing removed" 'grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d1)" ] && [ $RC = 3 ]'
 run "1\n5\nwrong\n" _sync_edit_job
 check 2d "wrong confirmation cancels" 'grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d1)" ]'
 mk; SCHED="timer Sat"; mkjob d3 >/dev/null; unset SCHED
@@ -619,7 +619,7 @@ PKE='source "$T/fn.sh"; _DRIVE_ROOTS=$T/mnt; rc=0; _pick_server_path false || rc
 run "2\n" bash -ec "$PKE"
 check 11u "errexit (bash -e): the presets picker lists the drive and .env paths and a choice still works" '[[ "$OUT" == *"1) $BARE  (USB drive /dev/sdb1, Files)"* && "$OUT" == *"rc=0 SP=$BARE/media" ]]'
 SSH_DOWN=1 run "q\n" bash -ec "$PKE"
-check 11v "errexit (bash -e): presets with the server unreachable: the hint, then the picker goes on" '[[ "$OUT" == *"Could not read the server'"'"'s drives - type a path."* && "$OUT" == *"rc=2 "* ]]'
+check 11v "errexit (bash -e): presets with the server unreachable: the hint, then the picker goes on" '[[ "$OUT" == *"Could not read the server'"'"'s drives - type a path."* && "$OUT" == *"rc=3 "* ]]'
 mv "$T/bin/findmnt.real" "$T/bin/findmnt"
 SSH_DOWN=1 run "q\n" bash -c "$PK"
 check 11t "server unreachable: no presets, a hint to type a path" '[[ "$OUT" == *"Could not read the server'"'"'s drives - type a path."* && "$OUT" != *"1)"* ]]'

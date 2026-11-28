@@ -157,11 +157,11 @@ check 1i "URL only in Kuma + Enter -> installs with http://<ip>:3001/api/push/<t
 newstep $'p\nhttp://example.invalid/api/push/NEWTOK?status=up' "$SCRIPTURL"
 check 1j "found + p + new URL -> shows the settings box once, installs the new URL" '[[ "$OUT" == *"Kuma monitor settings"* && "$OUT" != *"Set up the Kuma monitor first"* && "$(grep -c "Friendly Name" <<<"$OUT")" = 1 ]] && grep -q "PUSH_URL=http://example.invalid/api/push/NEWTOK$" $T/installed.sh'
 newstep "" "" ""; cronb=$(cat $T/cron)
-check 1k "nothing found + blank -> back, no changes: no sudo call, cron untouched" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"No changes."* && "$OUT" == *"STEP_RC=2"* ]] && [ ! -e $T/sudo.log -o "$(grep -vc "SUDO grep" $T/sudo.log 2>/dev/null)" = 0 ] && [ "$(cat $T/cron)" = "$cronb" ] && [ ! -e $T/installed.sh ]'
+check 1k "nothing found + blank -> back, no changes: no sudo call, cron untouched" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"STEP_RC=3"* ]] && [ ! -e $T/sudo.log -o "$(grep -vc "SUDO grep" $T/sudo.log 2>/dev/null)" = 0 ] && [ "$(cat $T/cron)" = "$cronb" ] && [ ! -e $T/installed.sh ]'
 newstep "q" "" ""
-check 1k2 "nothing found + q -> back, no changes" '[[ "$OUT" == *"STEP_RC=2"* && ! -e $T/installed.sh ]]'
+check 1k2 "nothing found + q -> back, no changes (rc 3)" '[[ "$OUT" == *"STEP_RC=3"* && ! -e $T/installed.sh ]]'
 newstep $'r\n' "$SCRIPTURL"; cronb=$(cat $T/cron)
-check 1l "r + blank confirm -> nothing removed" '[[ "$OUT" == *"Cancelled. Nothing removed."* ]] && [ -e $T/bin-dc.sh ] && [ "$(cat $T/cron)" = "$cronb" ]'
+check 1l "r + blank confirm -> nothing removed, rc 3" '[[ "$OUT" == *"STEP_RC=3"* ]] && [ -e $T/bin-dc.sh ] && [ "$(cat $T/cron)" = "$cronb" ]'
 newstep $'r\nyes' "$SCRIPTURL"
 check 1m "r + wrong confirm -> nothing removed" '[[ "$OUT" == *"did not match"* ]] && [ -e $T/bin-dc.sh ] && [ "$(cat $T/cron)" = "$cronb" ]'
 newstep $'r\ndisk-check' "$SCRIPTURL"
@@ -170,9 +170,9 @@ newstep $'r\ndisk-check' "" KUMATOKEN12345678; rm -f "$T/bin-dc.sh"; printf '0 1
 OUT=$(STEP_IN=$'r' run_step)
 check 1n2 "r with nothing installed -> says so, no confirm asked" '[[ "$OUT" == *"nothing to remove"* && "$OUT" != *"to confirm"* ]]'
 newstep "" "" $'AAA111\nBBB222'
-check 1o "two Kuma matches -> treated as not found (setup box + paste prompt, blank = back)" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"No changes."* && "$OUT" != *"Found the Push URL"* && ! -e $T/installed.sh ]]'
+check 1o "two Kuma matches -> treated as not found (setup box + paste prompt, blank = back)" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"STEP_RC=3"* && "$OUT" != *"Found the Push URL"* && ! -e $T/installed.sh ]]'
 newstep "" "" ""
-check 1p "docker failing -> not found, step does not abort and prints no error" '[[ "$OUT" == *"STEP_RC=2"* && "$OUT" != *F:* ]]'
+check 1p "docker failing -> not found, step does not abort and prints no error" '[[ "$OUT" == *"STEP_RC=3"* && "$OUT" != *F:* ]]'
 newstep "" "$SCRIPTURL" KUMATOKEN12345678
 check 1q "full token (script and Kuma) never appears in output" '[[ "$OUT" != *SCRIPTTOKEN* && "$OUT" != *KUMATOKEN12345678* ]]'
 newstep "" "" KUMATOKEN12345678
@@ -186,7 +186,7 @@ check 1w "matching tokens -> no warning, installs it" '[[ "$OUT" != *differs* ]]
 newstep "" "$SCRIPTURL" ""
 check 1x "empty Kuma result -> comparison skipped (no warning), script URL kept" '[[ "$OUT" != *differs* ]] && grep -q "PUSH_URL=$SCRIPTURL$" $T/installed.sh'
 STEP_EOF=1 newstep "" "$SCRIPTURL" KUMATOKEN12345678; cronb=$(cat $T/cron)
-check 1y "EOF on stdin at the choice prompt -> back (rc 2), nothing installed, cron untouched" '[[ "$OUT" == *"STEP_RC=2"* ]] && [ ! -e $T/installed.sh ] && ! grep -q "install -o" $T/sudo.log 2>/dev/null && [ "$(cat $T/cron)" = "$cronb" ]'
+check 1y "EOF on stdin at the choice prompt -> back (rc 3), nothing installed, cron untouched" '[[ "$OUT" == *"STEP_RC=3"* ]] && [ ! -e $T/installed.sh ] && ! grep -q "install -o" $T/sudo.log 2>/dev/null && [ "$(cat $T/cron)" = "$cronb" ]'
 check 1z "EOF run: full token never in output" '[[ "$OUT" != *SCRIPTTOKEN* && "$OUT" != *KUMATOKEN12345678* ]]'
 # 1za-1zc _cron_get: a crontab that cannot be read is an error (rc 1), but "no
 # crontab yet" and "crontab binary not installed" both read as an empty crontab.

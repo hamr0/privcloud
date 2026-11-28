@@ -66,10 +66,10 @@ check 4b "fresh .env mode 600, upload dir made" '[ "$(mode "$ENV_FILE")" = 600 ]
 # 5 Enter keeps the current photo path: nothing changes, nothing is created
 printf 'UPLOAD_LOCATION=%s/keep\nDB_DATA_LOCATION=/elsewhere/pg\nDB_PASSWORD=real\nFILES_LOCATION=/f\n' "$T" > "$ENV_FILE"; chmod 600 "$ENV_FILE"; cp "$ENV_FILE" "$T/before"
 rm -rf "$T/postgres"; cfg ""
-check 5a "Enter: .env byte-identical (DB_DATA_LOCATION untouched), 'Kept - nothing changed.'" '[ $RC = 0 ] && cmp -s "$T/before" "$ENV_FILE" && grep -q "Kept - nothing changed." "$T/out"'
+check 5a "Enter: .env byte-identical (DB_DATA_LOCATION untouched), rc 3 (run_step: Nothing changed)" '[ $RC = 3 ] && cmp -s "$T/before" "$ENV_FILE"'
 check 5b "Enter: no directory created (neither the photo path nor a derived postgres)" '[ ! -e "$T/keep" ] && [ ! -e "$T/postgres" ]'
 cfg "$T/keep"
-check 5c "typing the same path counts as keep" '[ $RC = 0 ] && cmp -s "$T/before" "$ENV_FILE" && grep -q "Kept - nothing changed." "$T/out"'
+check 5c "typing the same path counts as keep (rc 3)" '[ $RC = 3 ] && cmp -s "$T/before" "$ENV_FILE"'
 check 5d "the prompt shows both current values and says Enter keeps it" 'grep -q "Photos: *$T/keep" "$T/out" && grep -q "Database: */elsewhere/pg" "$T/out" && extract_fn step_immich_config "$SRC" | grep -q "Photo storage path (Enter keeps it)"'
 printf 'UPLOAD_LOCATION=%s/keep\nDB_DATA_LOCATION=/elsewhere/pg\nDB_PASSWORD=changeme_use_a_real_password\n' "$T" > "$ENV_FILE"
 cfg ""

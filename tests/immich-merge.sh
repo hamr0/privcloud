@@ -11,7 +11,7 @@ S=${SETUP_SH:-$H/../setup.sh}
 SETUP_SH=$S
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
-for f in _fv_pkg_version _env_quote _set_env ok fail info warn step_immich _remove_stale_privcloud_cmd; do extract_fn "$f" "$S"; done > "$T/fn.sh"
+for f in _menu_choice _fv_pkg_version _env_quote _set_env ok fail info warn step_immich _remove_stale_privcloud_cmd; do extract_fn "$f" "$S"; done > "$T/fn.sh"
 GREEN= RED= YELLOW= BOLD= DIM= NC=
 source "$T/fn.sh"
 ROOT=$(dirname "$S")
@@ -126,7 +126,7 @@ _immich_fix_permissions() { echo FIXPERM >> "$T/inst.log"; }
 _compose() { echo "compose $*" >> "$T/inst.log"; }
 printf 'UPLOAD_LOCATION=/x\n' > "$T/x.env"
 : > "$T/inst.log"; OUT=$(printf 'n\n' | step_immich_install 2>&1); RC=$?
-check 8a "Install: summary lists the config path and the four services; n = nothing pulled, no permission fix, rc 0" '[ $RC = 0 ] && [[ "$OUT" == *"Install summary"* && "$OUT" == *"Config:  $T/x.env"* && "$OUT" == *"immich-server immich-machine-learning redis database"* && "$OUT" == *"Cancelled - nothing pulled"* ]] && [ ! -s "$T/inst.log" ]'
+check 8a "Install: summary lists the config path and the four services; n = nothing pulled, no permission fix, rc 3" '[ $RC = 3 ] && [[ "$OUT" == *"Install summary"* && "$OUT" == *"Config:  $T/x.env"* && "$OUT" == *"immich-server immich-machine-learning redis database"* ]] && [ ! -s "$T/inst.log" ]'
 : > "$T/inst.log"; OUT=$(printf '\n' | step_immich_install 2>&1); RC=$?
 check 8b "Install: Enter = pull the four services, announced first ('Pulling 4 images')" '[ $RC = 0 ] && grep -qx "compose pull immich-server immich-machine-learning redis database" "$T/inst.log" && [[ "$OUT" == *"Pulling 4 images"* ]]'
 check_total

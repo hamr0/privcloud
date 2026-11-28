@@ -5608,13 +5608,18 @@ TIMEREOF
     # catches up a tick missed while the box was off — it never triggers an
     # initial run). So offer to run once now: confirms it works and seeds the
     # first backup instead of waiting up to a week.
+    local brc=0
     if _confirm_yn "Run the first backup now to verify it works?"; then
-        _immich_backup_run --yes --wait || true   # a start failure or a failed backup must not skip the hints below
+        _immich_backup_run --yes --wait || brc=1   # record the failure but still print the hints below, then return it
     fi
 
     echo ""
     info "Manage it anytime:  federver → 9  (Backup - Scheduled → Status / Run now / Remove)"
     info "View log:           tail $_IMMICH_BACKUP_LOG"
+    if (( brc )); then
+        warn "First backup failed - the schedule is installed anyway and runs at its next tick. Retry: federver → 9 → 10 (Run now); $_IMMICH_BACKUP_LOG has the details."
+    fi
+    return $brc
 }
 
 # Start the scheduled backup now, detached under systemd so it keeps running

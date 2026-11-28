@@ -370,7 +370,7 @@ check 9b "Set up: q at the destination = back (rc 3), nothing created" '[ $RC = 
 fresh; rm -rf "$NEWD"; go "$NEWD\ny\n1\n\nn\n" step_immich_backup
 check 9c "Set up, y at the confirm: now it is created (mkdir after the summary)" '[ $RC = 0 ] && [ -d "$NEWD" ] && [ -x "$BIN" ]'
 fresh; setup_sched "2\n1"
-go "\ny\n\n\n\nn\n" step_immich_backup
+go "\ny\n\n\nn\n" step_immich_backup
 check 9d "Set up again with a weekly schedule: shows the current one; Enter keeps destination, cadence and day (still Sun, 21 days)" '[ $RC = 0 ] && [[ "$OUT" == *"Current schedule: weekly Sun 03:00 -> $DEST"* ]] && grep -q "OnCalendar=Sun \*-\*-\* 03:00:00" "$UNITS/immich-backup.timer" && [ "$(_env() { sed -n "s/^RETENTION_DAYS=//p" "$CONF"; }; _env)" = 21 ]'
 check 9e "prompts: destination says 'Enter keeps it' when one exists, 'q = back' always (read -p is silent off a tty: source checked)" 'extract_fn step_immich_backup "$SRC" | grep -q "Enter keeps it: " && extract_fn step_immich_backup "$SRC" | grep -q "q = back" && extract_fn step_immich_backup "$SRC" | grep -q "Enter keeps the current"'
 fresh; setup_sched; : > "$T/systemctl.log"; go "n\n" _immich_backup_run
@@ -514,7 +514,10 @@ check 16a "first backup ok: waits, then the result block of THIS run (the old 'B
 fresh; echo "Mon Jan  5 03:00:00 AM UTC 2026: Backup complete → $DEST" > "$LOG"
 SVC_RUN=1 FAIL_DUMP=1 run_errexit step_immich_backup < <(firstrun); svc_done
 echo "---- sample: Set up, first backup failed ----"; echo "$OUT" | sed -n '/Running the first/,$p'; echo "---------------------------------------------"
-check 16b "first backup failed: the script's lines and 'Backup failed', no success block (despite the older 'complete' line in the log), Set up still ends with its hints, rc 0" '[ $RC = 0 ] && [[ "$OUT" == *"DB dump FAILED"* && "$OUT" == *"Backup failed (see above)."* && "$OUT" != *"✓ Backup complete"* && "$OUT" == *"Manage it anytime"* ]]'
+check 16b "first backup failed: the script's lines and 'Backup failed', no success block (despite the older 'complete' line in the log), Set up still ends with its hints, then warns and returns rc 1" '[ $RC = 1 ] && [[ "$OUT" == *"DB dump FAILED"* && "$OUT" == *"Backup failed (see above)."* && "$OUT" != *"✓ Backup complete"* && "$OUT" == *"Manage it anytime"* && "$OUT" == *"schedule is installed anyway"* ]]'
+fresh; : > "$LOG"
+run_errexit step_immich_backup < <(printf '%s\ny\n1\n\nn\n' "$DEST")
+check 16b2 "answering n to 'Run the first backup now?': no backup run, no failure warning, rc 0" '[ $RC = 0 ] && [[ "$OUT" == *"Manage it anytime"* && "$OUT" != *"First backup failed"* && "$OUT" != *"Running the first"* ]]'
 # on a terminal the wait ticks in place
 fresh; : > "$LOG"
 TTYW=$(SVC_RUN=1 RS_SLEEP=3 script -qec "printf '%s\ny\n1\n\ny\n' '$DEST' | bash $T/app/run.sh --run step_immich_backup" /dev/null 2>&1 | tr -d '\r'); svc_done

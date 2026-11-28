@@ -79,6 +79,7 @@ go "$T/zips\ny\n" step_immich_fix_gp
 check 6c "fix-gp: zips found, summary, y -> scripts/google-takeout-fix.sh gets the path" '[ $RC = 0 ] && grep -qx "fixgp $T/zips" "$FIX_LOG" && [[ "$OUT" == *"Zips:    1 (2.0K)"* && "$OUT" == *"Output:  $T/zips/extracted"* && "$OUT" == *"Free:"* ]]'
 : > "$FIX_LOG"; go "$T/zips\nn\n" step_immich_fix_gp
 check 6d "fix-gp: n at the summary -> nothing run, nothing created" '[ $RC = 3 ] && [ ! -s "$FIX_LOG" ] && [ ! -e "$T/zips/extracted" ]'
+# 6h-1 (exit 1) is a boundary case that also passes on the old code; 6h-2 and 6h-3 are the fail-first proof
 for r in 1 2 3; do FIX_RC=$r go "$T/zips\ny\n" step_immich_fix_gp
 check 6h-$r "fix-gp: the script exiting $r is FAILED (rc 1), never Back/Nothing changed" '[ $RC = 1 ]'; done; : > "$FIX_LOG"
 go "q\n" step_immich_fix_gp

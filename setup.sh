@@ -5672,10 +5672,10 @@ _immich_backup_wait() {
     info "Ctrl-C stops only the waiting - the backup keeps running."
     while :; do
         el=$((SECONDS - t0))
+        st=$(systemctl show immich-backup.service -p ActiveState,SubState,ExecMainStatus 2>/dev/null || true)   # state BEFORE the log: "stopped" then always comes with a log read taken after it stopped
         tail -n +$((n0 + 1)) "$_IMMICH_BACKUP_LOG" 2>/dev/null > "$res" || true
         final=$(grep -E 'Backup (complete|FAILED)' "$res" | tail -1 || true)
         [[ -n "$final" ]] && break
-        st=$(systemctl show immich-backup.service -p ActiveState,SubState,ExecMainStatus 2>/dev/null || true)
         if [[ "$st" == *ActiveState=activating* || "$st" == *ActiveState=active* ]]; then seen=1
         elif (( seen || el > 10 )); then break; fi   # stopped without a result line (a start that never ran also lands here)
         (( intr )) && break

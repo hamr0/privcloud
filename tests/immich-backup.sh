@@ -537,6 +537,23 @@ check 16f "Ctrl-C while waiting: says it only stopped waiting, rc 0, the backup 
 fresh; setup_sched; : > "$LOG"; rm -f "$T/svc.pid"
 WN=$(bash -c "$(sed '$d' "$T/app/run.sh"); sudo systemctl start --no-block immich-backup.service; _immich_backup_wait 0 600; echo RC=\$?" 2>&1)
 check 16g "service never ran and the log stayed empty: says it stopped without a result (rc 1), does not wait for the limit" '[[ "$WN" == *"stopped without a result"* && "$WN" == *RC=1* ]]'
+# the service finishes between the wait's two reads: 1st `show` = active, 2nd `show` = writes the result line and answers inactive
+fresh; setup_sched; : > "$LOG"; rm -f "$T/show.n"; mkdir -p "$T/bin2"
+cat > "$T/bin2/systemctl" <<'X'
+#!/bin/bash
+case "$*" in
+  "show immich-backup.service"*)
+    n=$(cat "$T/show.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$T/show.n"
+    if [ "$n" = 0 ]; then printf 'ActiveState=activating\nSubState=start\nExecMainStatus=0\n'
+    else echo "Mon Jan  5 03:00:00 AM UTC 2026: Photos synced → $DEST/immich/photos/" >> "$LOG"
+         echo "Mon Jan  5 03:00:01 AM UTC 2026: Backup complete → $DEST" >> "$LOG"
+         printf 'ActiveState=inactive\nSubState=dead\nExecMainStatus=0\n'; fi ;;
+  *) exec "$T/bin/systemctl" "$@" ;;
+esac
+X
+chmod +x "$T/bin2/systemctl"
+WR=$(LOG="$LOG" DEST="$DEST" PATH="$T/bin2:$PATH" bash -c "$(sed '$d' "$T/app/run.sh"); _immich_backup_wait 0 60; echo RC=\$?" 2>&1)
+check 16g2 "the service finishes between the wait's log read and its state read: the result is still shown (rc 0), never 'stopped without a result'" '[[ "$WR" == *"✓ Backup complete - "* && "$WR" == *RC=0* && "$WR" != *"stopped without a result"* ]]'
 fresh; setup_sched; : > "$T/systemctl.log"; go "\n" _immich_backup_run
 check 16h "Run now (9 → 10) keeps its background behaviour: starts, shows the recent log, no wait" '[ $RC = 0 ] && grep -q "start --no-block immich-backup.service" "$T/systemctl.log" && [[ "$OUT" == *"Recent log"* && "$OUT" != *"Running the first backup"* ]]'
 

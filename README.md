@@ -36,7 +36,7 @@ git clone https://github.com/hamr0/privcloud.git && cd privcloud
 ### What you need
 
 - A **mini PC** with **Fedora XFCE 43** (8GB+ RAM, 128GB+ disk) — any small refurbished box works, e.g. HP ProDesk 400 G4 DM
-- A **laptop** on the same network — macOS, Linux, or Windows with WSL (you'll run everything from here after the first boot)
+- A **Linux laptop** on the same network, ideally Fedora (you'll run everything from here after the first boot; the laptop halves of Tailscale and Syncthing install via `dnf`, other distros install those two by hand)
 - A **USB stick** (8GB+) for the Fedora installer, plus an **ethernet cable**
 - About **30 minutes**
 - *Optional:* a free [Tailscale](https://tailscale.com) account for remote access
@@ -46,8 +46,8 @@ git clone https://github.com/hamr0/privcloud.git && cd privcloud
 1. Flash Fedora XFCE to USB and install it on the mini PC
 2. On the server (with a monitor): clone the repo and run `./setup.sh` → pick **1** to enable SSH
 3. Unplug the monitor — everything from here runs from your laptop
-4. On your laptop: clone the repo and run `./setup.sh` → pick **2** (SSH key), then **3 → 7** in order
-5. Open your services in the browser — Immich at `:2283`, music at `:4533`, files at `:8080` (Immich: `federver` → **9** → Install, then **7** → Deploy)
+4. On your laptop: clone the repo and run `./setup.sh` → pick **2** (SSH key), then **a** (Run all: system update, auto-updates, Docker, firewall, deploy every service)
+5. Open your services in the browser — Immich at `:2283`, music at `:4533`, files at `:8080`, Uptime Kuma at `:3001`
 
 Every step is safe to re-run. Server steps auto-route via SSH; laptop steps run locally.
 
@@ -71,6 +71,8 @@ Every step is safe to re-run. Server steps auto-route via SSH; laptop steps run 
 | **Remote Desktop** | The full Fedora desktop, from any device |
 | **Watchtower** | Keeps everything up-to-date automatically |
 | **Backups** | One-time or scheduled (systemd timer) backups of your photos + Immich database — no downtime, defaults to an external drive |
+| **Sync jobs** | Copy folders between laptop and server, now or on a schedule; append-only by default, mirror only when you type "delete" |
+| **Disk monitor** | Checks every 5 minutes and alerts through Uptime Kuma when a drive passes 85% |
 
 ---
 

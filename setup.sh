@@ -6679,7 +6679,7 @@ _mirror_preview() {
     [[ -t 1 ]] && printf '\r\033[K'
     if (( intr )); then
         rm -f "$list"
-        echo ""; info "Cancelled - nothing changed."
+        echo ""
         return 1
     fi
     if (( rc != 0 )); then
@@ -6763,7 +6763,6 @@ _mirror_delete_q() {  # copy|save
         fi
         read -r reply || reply=""
         if [[ "${reply//,/}" == "$_mirror_want" ]]; then return 0; fi
-        info "Cancelled - nothing changed."
         return 1
     fi
     if [[ "$1" == save ]]; then
@@ -6773,7 +6772,6 @@ _mirror_delete_q() {  # copy|save
     fi
     read -r reply || reply=""
     if [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]; then return 0; fi
-    info "Cancelled - nothing changed."
     return 1
 }
 
@@ -6786,7 +6784,7 @@ _mirror_confirm() {
     _mirror_flush
     read -p "  Proceed? [y/N] " -n 1 -r
     echo ""
-    [[ $REPLY =~ ^[Yy]$ ]] || { info "Cancelled."; return 1; }
+    [[ $REPLY =~ ^[Yy]$ ]] || return 1
 }
 
 # A source that is a symlink to a directory: `rsync link dest/` copies the link itself (a few
@@ -7790,7 +7788,7 @@ _sync_show_status() {
         else
             grep -q "disk-check" <<<"$server_crons" && continue
         fi
-        local _hint="14 → 7"; [[ "$_n" == immich-backup ]] && _hint="14 → 6"
+        local _hint="16 → 2"; [[ "$_n" == immich-backup ]] && _hint="16 → 5"
         if $cron_known; then
             echo -e "  ${YELLOW}$(printf '%-20s %-18s' "$_n" "not scheduled")${NC} reinstall via $_hint"
         else
@@ -7873,7 +7871,7 @@ _sync_show_status() {
                 # alert-only log. Missing = old script not yet reinstalled.
                 if [[ "$when" == "never" ]]; then
                     when="—"
-                    status="${DIM}no run recorded (reinstall via 14 → 7)${NC}"
+                    status="${DIM}no run recorded (reinstall via 16 → 6)${NC}"
                 elif [[ "$age" =~ ^-?[0-9]+$ ]] && (( age > 720 )); then
                     # Cron runs every 5 min; >12 min old means it stopped running.
                     status="${YELLOW}⚠ stale (last ${when})${NC}"

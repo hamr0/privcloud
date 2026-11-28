@@ -293,7 +293,7 @@ go "\n$ONE\ndelete\ny\n" step_immich_backup_once
 check 7v "mirror: guard, preview of the deletion, y: rsync --delete runs, the stray file at the destination is gone" '[ $RC = 0 ] && [[ "$OUT" == *"1 file would be deleted at $ONE/immich/photos"* && "$OUT" == *"Mode: mirror"* && "$OUT" == *"Delete these 1 file and copy? [y/N]"* ]] && grep -q -- "--delete" "$RS_LOG" && [ ! -e "$ONE/immich/photos/stray" ] && [ -f "$ONE/immich/photos/library/u1/a.jpg" ]'
 one_fresh; mkdir -p "$ONE/immich/photos"; echo stray > "$ONE/immich/photos/stray"
 go "\n$ONE\ndelete\n\n" step_immich_backup_once
-check 7w "mirror, Enter at the deletion question: cancelled, rc 3, nothing deleted or copied" '[ $RC = 3 ] && [ -e "$ONE/immich/photos/stray" ] && [ ! -e "$ONE/immich/photos/library" ] && [[ "$OUT" == *"Cancelled - nothing changed"* ]]'
+check 7w "mirror, Enter at the deletion question: cancelled, rc 3, nothing deleted or copied" '[ $RC = 3 ] && [ -e "$ONE/immich/photos/stray" ] && [ ! -e "$ONE/immich/photos/library" ] && [[ "$OUT" != *"Cancelled"* ]]'
 one_fresh; mkdir -p "$ONE/immich/photos"; echo stray > "$ONE/immich/photos/stray"
 go "\n$ONE\nno thanks\n" step_immich_backup_once
 check 7x "anything but the word delete = append: nothing deleted" '[ $RC = 0 ] && [ -e "$ONE/immich/photos/stray" ] && ! grep -q -- --delete "$RS_LOG" && [[ "$OUT" == *"Append only"* ]]'

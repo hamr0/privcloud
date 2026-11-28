@@ -113,7 +113,7 @@ check 2g "dry-run command works for an rsync line without the standard flag pref
 # ── 3  delete + Enter -> nothing changed ──────────────────────────────────
 mk; run "${ONE}delete\n\n$Y" LOCALCMD
 check 3a "delete + Enter: nothing copied, nothing deleted" '! copied && extras_kept'
-check 3b "prints Cancelled - nothing changed." '[[ "$OUT" == *"Cancelled - nothing changed."* ]]'
+check 3b "cancel prints no own Cancelled line (run_step says Nothing changed)" '[[ "$OUT" != *"Cancelled"* ]]'
 mk; run "${ONE}delete\nn\n$Y" LOCALCMD
 check 3c "delete + n: nothing copied, nothing deleted" '! copied && extras_kept'
 
@@ -156,7 +156,7 @@ mkempty; run "${ONE}delete\ny\n$Y" LOCALCMD
 check 5c "only empty folders to remove: warned, not 'Nothing to delete'" '[[ "$OUT" == *"⚠ 2 empty folders would be removed at $T/d:"* && "$OUT" == *"e1/"* && "$OUT" != *"Nothing to delete"* ]]'
 check 5d "empty-folders-only still asks y/N, then removes them" '[[ "$OUT" == *"Delete these 2 empty folders and copy? [y/N]: "* ]] && empties_gone && [[ "$OUT" == *"Mirror complete - 2 deleted"* ]]'
 mkempty; run "${ONE}delete\nn\n$Y" LOCALCMD
-check 5e "empty-folders-only + n: nothing removed" 'empties_kept && [[ "$OUT" == *"Cancelled - nothing changed."* ]]'
+check 5e "empty-folders-only + n: nothing removed" 'empties_kept && [[ "$OUT" != *"Cancelled"* && $RC = 3 ]]'
 mkempty; mkdir "$T/d/e3" "$T/d/e4" "$T/d/e5" "$T/d/e6" "$T/d/e7"
 run "${ONE}delete\nn\n$Y" LOCALCMD
 check 5f "more than 5 empty folders: 5 groups then '... and M more folders'" '[[ "$OUT" == *"⚠ 7 empty folders would be removed"* && "$OUT" == *"... and 2 more folders"* ]]'
@@ -181,7 +181,7 @@ check 5ja "local mirror, 3 deletions, ONE y: copies and deletes" 'copied && extr
 check 5jb "exactly one [y/N], no Proceed?, asked after the summary box" '[ "$(nq)" = 1 ] && [[ "$OUT" != *"Proceed?"* ]] && box_then_q "Delete these 3 files and copy? [y/N]: "'
 check 5jc "the preview (summary, full list) still prints before the box" 'PRE=${OUT%%"One-time local copy"*}; [[ "$PRE" == *"3 files would be deleted"* && "$PRE" == *"Full list: "* ]]'
 mk; run "${ONE}delete\n" LOCALCMD
-check 5jd "Enter at the one question cancels: nothing copied or deleted" '! copied && extras_kept && [[ "$OUT" == *"Cancelled - nothing changed."* ]]'
+check 5jd "Enter at the one question cancels: nothing copied or deleted" '! copied && extras_kept && [[ "$OUT" != *"Cancelled"* && $RC = 3 ]]'
 mk; mkdir -p "$T/d/full"; echo f > "$T/d/full/f"; run "${ONE}delete\n4\n" LOCALCMD
 check 5jf "wipe guard: typed count is the only question, copy runs" 'box_then_q "Type 4 to delete and copy, Enter = cancel: " && [ "$(nq)" = 0 ] && [[ "$OUT" != *"Proceed?"* ]] && extras_gone && copied'
 mk; mkdir -p "$T/d/full"; echo f > "$T/d/full/f"; run "${ONE}delete\ny\n" LOCALCMD
@@ -268,7 +268,7 @@ echo q > "$T/d/stray"; echo n > "$T/d/sub/stray2"
 jobrun j1
 check 8e "cron run of a mirror job deletes extras" '[ ! -e "$T/d/stray" ] && [ ! -e "$T/d/sub/stray2" ] && copied'
 mkjob mirror "n\n"
-check 8f "Save = n: nothing saved, no cron line, nothing copied" '[ ! -e "$JOB" ] && [ -z "$(recmode j1)" ] && [ ! -s "$CRON_FILE" ] && ! copied && [[ "$OUT" == *"Cancelled - nothing changed."* ]]'
+check 8f "Save = n: nothing saved, no cron line, nothing copied" '[ ! -e "$JOB" ] && [ -z "$(recmode j1)" ] && [ ! -s "$CRON_FILE" ] && ! copied && [[ "$OUT" != *"Cancelled"* && $RC = 3 ]]'
 mkjob append "\n"
 check 8g "append job: stored as append, no prompt" '[ "$(recmode j1)" = append ] && [[ "$OUT" != *"Save this job"* ]]'
 echo q > "$T/d/stray"
@@ -398,7 +398,7 @@ run "1\n6\ndelete\ny\n" EDIT
 check 10h "mirror refused on an empty source: job stays append" '[ "$(recmode j1)" = append ] && [[ "$OUT" == *"Refused."* ]]'
 mkjob append "\n" >/dev/null
 run "1\n6\ndelete\n\n" EDIT
-check 10i "Save = Enter: job unchanged" '[ "$(recmode j1)" = append ] && [[ "$OUT" == *"Cancelled - nothing changed."* ]]'
+check 10i "Save = Enter: job unchanged" '[ "$(recmode j1)" = append ] && [[ "$OUT" != *"Cancelled"* && $RC = 3 ]]'
 mkjob append "\n" >/dev/null; rm -rf "$T/d"; mkdir -p "$T/d/sub" "$T/d/e1" "$T/d/e2"; echo a > "$T/d/a"; echo b > "$T/d/sub/b"
 run "1\n6\ndelete\nn\n" EDIT
 check 10q "Change copy mode with only empty folders to remove: warned before the Save prompt" '[[ "$OUT" == *"⚠ 2 empty folders would be removed at $T/d:"*"Save this job as mirror? [y/N]: "* && "$OUT" != *"Nothing to delete"* ]]'

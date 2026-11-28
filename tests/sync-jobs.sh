@@ -21,7 +21,7 @@ BOLD=; DIM=; RED=; GREEN=; YELLOW=; BLUE=; NC=
            _mirror_scan _mirror_wipe_sized _mirror_preview _mirror_measure _size_h _commas _tick _mirror_delete_q _mirror_confirm _mirror_gate _src_size _confirm_delete \
            _sync_mirror_block _sync_job_mode _sync_job_field _sync_job_set_mode _sync_mode_cell _sync_result_text _sync_last_result \
            _sync_result_text _sync_change_mode _sync_execute_or_schedule _sync_show_status _sync_edit_job _sync_list_jobs \
-           _sync_delete_job _sync_job_delete _sync_cron_split _sync_registry_load _sync_change_schedule _sync_install_timer _sync_remove_timer \
+           _sync_job_delete _sync_cron_split _sync_registry_load _sync_change_schedule _sync_install_timer _sync_remove_timer \
            _sync_rec_load _sync_rec_write _sync_valid_name _sync_default_name _sync_write_launcher _sync_job_run _sync_job_go \
            _sync_job_operands _dirlink_target _fold_dirlink _sync_job_steps _sync_job_import_legacy _sync_prepare_dest _sync_rec_set_schedule _sync_rec_mode _sync_job_go _sync_import_all_legacy _sync_tokenize _sync_one_time_backup _env_get _server_path_presets _pick_server_path step_sync _sync_pick_schedule_unused; do
     extract_fn "$f" "$SRC"; done
@@ -138,24 +138,21 @@ run "" _sync_change_schedule a1 Sun timer
 check 1g "timer -> timer: only the OnCalendar changes" 'grep -q "^OnCalendar=weekly" "$T/home/.config/systemd/user/sync-a1.timer"'
 unset SCHED
 
-# ── 2  delete (pinned): menu Delete and Edit -> Delete ───────────────────
+# ── 2  delete (pinned): Edit job -> 5 Delete ───────────────────
 mk; mkjob d1 >/dev/null; mkjob d2 >/dev/null; echo log > "$(LOGF d1)"; echo log > "$(LOGF d2)"
-run "1\nsync-d1\n" _sync_delete_job
-check 2a "Delete a job: cron line, script and log of that job are gone" '! grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ ! -e "$(SCRIPT d1)" ] && [ ! -e "$(LOGF d1)" ] && [[ "$OUT" == *"Deleted"*"d1"* ]]'
+run "1\n5\nsync-d1\n" _sync_edit_job
+check 2a "Edit job -> Delete: cron line, script and log of that job are gone" '! grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ ! -e "$(SCRIPT d1)" ] && [ ! -e "$(LOGF d1)" ] && [[ "$OUT" == *"Deleted"*"d1"* ]]'
 check 2b "the other job is untouched" 'grep -q "sync-d2.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d2)" ] && [ -e "$(LOGF d2)" ]'
 mk; mkjob d1 >/dev/null
-run "1\n\n" _sync_delete_job
+run "1\n5\n\n" _sync_edit_job
 check 2c "blank confirmation cancels: nothing removed" 'grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d1)" ] && [[ "$OUT" == *"Nothing deleted"* ]]'
-run "1\nwrong\n" _sync_delete_job
+run "1\n5\nwrong\n" _sync_edit_job
 check 2d "wrong confirmation cancels" 'grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ -e "$(SCRIPT d1)" ]'
-mk; mkjob d1 >/dev/null; echo log > "$(LOGF d1)"
-run "1\n5\nsync-d1\n" _sync_edit_job
-check 2e "Edit job -> Delete does the same removal" '! grep -q "sync-d1.sh" "$CRON_FILE" 2>/dev/null && [ ! -e "$(SCRIPT d1)" ] && [ ! -e "$(LOGF d1)" ] && [[ "$OUT" == *"Deleted"*"d1"* ]]'
 mk; SCHED="timer Sat"; mkjob d3 >/dev/null; unset SCHED
-run "1\nsync-d3\n" _sync_delete_job
+run "1\n5\nsync-d3\n" _sync_edit_job
 check 2f "a timer job: timer + service units, script and log are removed" '[ ! -e "$T/home/.config/systemd/user/sync-d3.timer" ] && [ ! -e "$T/home/.config/systemd/user/sync-d3.service" ] && [ ! -e "$(SCRIPT d3)" ]'
-run "" _sync_delete_job
-check 2g "no jobs: says so" '[[ "$OUT" == *"No sync jobs to delete."* ]]'
+run "" _sync_edit_job
+check 2g "no jobs: says so" '[[ "$OUT" == *"No sync jobs to edit."* ]]'
 
 # ── 3  dotted job names are listed and manageable (was: empty name) ──────
 mk; mkjob dotted >/dev/null
@@ -172,7 +169,7 @@ OUT=$(status)
 check 3b "Status row carries the dotted name" 'grep -q "^  my.photos " <<<"$OUT"'
 run "1\n6\n\n" _sync_edit_job
 check 3c "Edit job opens the dotted job" '[[ "$OUT" == *"my.photos"*"cron"* ]]'
-run "1\nsync-my.photos\n" _sync_delete_job
+run "1\n5\nsync-my.photos\n" _sync_edit_job
 check 3d "Delete removes the dotted job" '! grep -q "sync-my.photos.sh" "$CRON_FILE" 2>/dev/null && [ ! -e "$(SCRIPT my.photos)" ]'
 
 # ── 4  the logged result of a run: rsync exit 0 / 23 / 24 / 255 ──────────
@@ -510,7 +507,7 @@ check 9j "a script with CRLF line endings converts too" '_sync_rec_load c1 && [ 
 legacy_mk; legacy d.1 cur-append
 OUT=$(status)
 check 9k "a dotted-name job converts and stays listed, editable and deletable" '_sync_rec_load d.1 && grep -qE "^  d.1 " <<<"$OUT" && [[ "$(_sync_list_jobs)" == *"d.1"* ]]'
-run "1\nsync-d.1\n" _sync_delete_job
+run "1\n5\nsync-d.1\n" _sync_edit_job
 check 9l "...delete removes its launcher and record" '[ ! -e "$BIND/sync-d.1.sh" ] && [ ! -e "$LOGD/d.1.job" ] && ! grep -q "sync-d.1.sh" "$CRON_FILE" 2>/dev/null'
 
 # refusals: left untouched, shown in Status with the reason and the path
@@ -583,7 +580,7 @@ refuse() { # input-for-menu pick-script: run step_sync / _sync_one_time_backup w
 WHY="$BARE/up is on $BARE, which is not mounted - plug in the drive or pick another path."
 refuse "1\ndelete\n" _sync_one_time_backup; _pick_server_path() { server_path=$BARE/up; }
 run "1\ndelete\n" _sync_one_time_backup
-check 11i "one-time upload (16 -> 5) to an unmounted /mnt/<x>: refused before the preview, nothing created" '[ $RC = 1 ] && [[ "$OUT" == *"$WHY"* && "$OUT" != *"Proceed"* && "$OUT" != *"Nothing to delete"* ]] && [ ! -e "$BARE/up" ] && [ ! -s "$RSYNC_LOG" ]'
+check 11i "one-time upload (16 -> 4) to an unmounted /mnt/<x>: refused before the preview, nothing created" '[ $RC = 1 ] && [[ "$OUT" == *"$WHY"* && "$OUT" != *"Proceed"* && "$OUT" != *"Nothing to delete"* ]] && [ ! -e "$BARE/up" ] && [ ! -s "$RSYNC_LOG" ]'
 check 11j "...and says first that it is checking the server's drives" '[[ "$OUT" == *"Checking the server'"'"'s drives..."* ]]'
 refuse "4\n" _sync_one_time_backup
 check 11k "one-time server -> server (4): destination refused the same way, before the sudo prompt" '[ $RC = 1 ] && [[ "$OUT" == *"$WHY"* && "$OUT" != *"sudo"* ]] && [ ! -e "$BARE/up" ]'

@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- **Set up no longer ends DONE when the first backup failed.** `federver -> 9 -> 8` now prints a warning and ends FAILED if its "Run the first backup now?" run fails; the schedule stays installed and the hints still print.
+
 - **A failed Google Takeout fix, a failed scheduled-backup Run now and a closed prompt no longer read as success or Back.** `federver -> 9 -> 6` passed the fix script's own exit code through, so a corrupt zip (unzip exits 2) showed as Back with no FAILED and no pause; any non-zero exit is now FAILED. `federver -> 16 -> 5 -> Run now` swallowed every failure and showed `DONE`; the menu now returns the action's own result. `_confirm_yn` treated end of input (Ctrl-D) as yes; it now answers no.
 
 - **Backing out of a menu no longer says DONE.** Pressing Enter on an empty `Choice [0-6]:` in `federver -> 16` printed `Invalid choice.` and then `✓ Manage sync and backups - DONE`, because the menu returned success. Every numbered menu now ends in one of four ways: an action ran (`✓ DONE` / `✗ FAILED`, as before); Enter or `0` at the menu goes straight back to the main menu with no banner and no pause; a typo prints `Invalid choice.` and asks the same question again; and backing out partway through an action (`q` = back at a later prompt, `n` at a confirm, Enter keeps the current value) shows a dim `- Nothing changed` and the pause, never DONE. One helper, `_menu_choice`, reads every menu choice, and `run_step` documents the return codes (2 = backed out at a menu, 3 = backed out partway; both pass through the ssh hop unchanged). Prompts that state a default (`default: 1`, `Enter keeps...`) keep that meaning. Covered by `tests/menu-outcomes.sh`, which drives every menu with Enter, `0`, `99` then `0` and a closed stdin.

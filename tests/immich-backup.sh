@@ -511,6 +511,7 @@ fresh; : > "$LOG"; echo "Mon Jan  5 03:00:00 AM UTC 2026: Backup complete → $D
 SVC_RUN=1 run_errexit step_immich_backup < <(firstrun); svc_done
 echo "---- sample: Set up, first backup ok ----"; echo "$OUT" | sed -n '/Running the first/,$p'; echo "------------------------------------------"
 check 16a "first backup ok: waits, then the result block of THIS run (the old 'Backup complete' log line is not taken for it), hints still follow" '[ $RC = 0 ] && [[ "$OUT" == *"Running the first backup…"* && "$OUT" =~ "✓ Backup complete - "[0-9][0-9]:[0-9][0-9]", took "[0-9]+s ]] && [[ "$OUT" == *"    Saved to  $DEST/immich/"* && "$OUT" == *"    Photos    copied"* && "$OUT" == *"    Database  "*" B, saved as immich-db-"* && "$OUT" == *"How to restore: customer guide"* && "$OUT" == *"Manage it anytime"* && "$OUT" != *"Settings"* && "$OUT" != *"Recent log"* ]]'
+check 16a2 "Set up result block: Retention says photos are an append-only copy, never a live mirror" '[[ "$OUT" == *"(DB dumps; photos: append-only copy, never pruned)"* && "$OUT" != *"live mirror"* ]]'
 fresh; echo "Mon Jan  5 03:00:00 AM UTC 2026: Backup complete → $DEST" > "$LOG"
 SVC_RUN=1 FAIL_DUMP=1 run_errexit step_immich_backup < <(firstrun); svc_done
 echo "---- sample: Set up, first backup failed ----"; echo "$OUT" | sed -n '/Running the first/,$p'; echo "---------------------------------------------"

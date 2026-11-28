@@ -5600,7 +5600,7 @@ TIMEREOF
     echo -e "    Includes:    ${BOLD}database + photos${NC} ${DIM}(no downtime)${NC}"
     echo -e "      • DB dumps → ${DIM}$BACKUP_DIR/immich/db/immich-db-*.sql.gz${NC}"
     echo -e "      • Photos   → ${DIM}$BACKUP_DIR/immich/photos/${NC} ${DIM}(rsync, append-only)${NC}"
-    echo -e "    Retention:   ${BOLD}${retention_days} days${NC} ${DIM}(DB dumps; photos kept as a live mirror)${NC}"
+    echo -e "    Retention:   ${BOLD}${retention_days} days${NC} ${DIM}(DB dumps; photos: append-only copy, never pruned)${NC}"
     echo -e "    Persistent:  ${BOLD}yes${NC} ${DIM}(catches up missed runs)${NC}"
     echo -e "    On failure:  ${BOLD}3 retries 30min apart${NC}"
     echo ""

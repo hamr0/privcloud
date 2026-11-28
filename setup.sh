@@ -4076,8 +4076,8 @@ _immich_need_env() {
 
 # The one prompt rule of Manage Immich (federver -> 9): a path prompt names the current value
 # ("Enter keeps it") and accepts q = back; a write or a long step shows ONE summary, then ONE
-# confirm - [Y/n] when safe, [y/N] ("N" as 2nd arg) when destructive.
-# _ask_path OUTVAR LABEL [CURRENT]: sets OUTVAR (~ expanded, pasted quotes stripped); rc 2 on q.
+# confirm - [Y/n].
+# _ask_path OUTVAR LABEL [CURRENT]: sets OUTVAR (~ expanded, pasted quotes stripped); rc 3 on q.
 _ask_path() {
     local -n _ap_out=$1
     local _ap_ans
@@ -4092,13 +4092,9 @@ _ask_path() {
     _ap_ans="${_ap_ans//\'/}"
     _ap_out="${_ap_ans//\"/}"
 }
-_confirm_yn() { # question [N]
+_confirm_yn() { # question
     local a
-    if [[ "${2:-Y}" == N ]]; then
-        read -rp "  $1 [y/N]: " a; [[ "$a" =~ ^[Yy] ]]
-    else
-        read -rp "  $1 [Y/n]: " a; [[ ! "$a" =~ ^[Nn] ]]
-    fi
+    read -rp "  $1 [Y/n]: " a; [[ ! "$a" =~ ^[Nn] ]]
 }
 
 step_immich_install() {

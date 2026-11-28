@@ -92,7 +92,7 @@ Closes D1, D2, D6, D13, D23 and the `-s`/plan part of D12. Also needs design rev
 
 ### D13: delete exists twice
 
-`_sync_edit_job` option 5 and `_sync_delete_job` do the same work apart from wording. No failure (docs/archive/spec-single-source.md:206-206).
+`_sync_edit_job` option 5 and the old `_sync_delete_job` did the same work apart from wording. `_sync_delete_job` and menu item "Sync - Delete a job" are removed; Delete lives only under `16 → 3 Edit job → 5`, calling `_sync_job_delete`.
 
 ### Problem 3 (D6): endpoint baked into scripts
 

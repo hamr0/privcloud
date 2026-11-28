@@ -5615,7 +5615,7 @@ TIMEREOF
 _immich_backup_run() { # [--yes] [--wait]  (--yes: the caller just asked; --wait: show the result, see _immich_backup_wait)
     if [ ! -x "$_IMMICH_BACKUP_BIN" ]; then
         warn "No scheduled Immich backup is configured yet."
-        info "Set one up first: federver → 9 → Backup - Scheduled → Set up  (or federver → 16 → 6)."
+        info "Set one up first: federver → 9 → Backup - Scheduled → Set up  (or federver → 16 → 5)."
         return 0
     fi
     local last_run
@@ -5800,10 +5800,10 @@ _immich_backup_status() {
     if [ "$mechanism" != "timer" ] && [ "$mechanism" != "cron" ]; then
         echo ""
         if [ "$cron_checked" -eq 1 ]; then
-            info "Re-enable:  Backup → Scheduled → Set up  (federver → 9 → Backup - Scheduled → Set up, or federver → 16 → 6)."
+            info "Re-enable:  Backup → Scheduled → Set up  (federver → 9 → Backup - Scheduled → Set up, or federver → 16 → 5)."
         else
             info "Verify by hand:  sudo crontab -l | grep -i immich"
-            info "Set up the schedule:  Backup → Scheduled → Set up  (federver → 9 → Backup - Scheduled → Set up, or federver → 16 → 6)."
+            info "Set up the schedule:  Backup → Scheduled → Set up  (federver → 9 → Backup - Scheduled → Set up, or federver → 16 → 5)."
         fi
     fi
 
@@ -5888,7 +5888,7 @@ _immich_backup_remove() {
     ok "Scheduled Immich backup removed. Backup files left intact."
 }
 
-# Management submenu for the scheduled backup, used by federver → 16 → 6.
+# Management submenu for the scheduled backup, used by federver → 16 → 5.
 # (federver → 9 lists the same four actions flat and calls step_immich_backup /
 # _immich_backup_status / _immich_backup_run / _immich_backup_remove directly;
 # both drive the same single schedule.)
@@ -6077,7 +6077,7 @@ DISKEOF
 _disk_check_existing_note() {
     if [ -e /usr/local/bin/disk-check.sh ]; then
         warn "A previously installed disk-check is still installed and unchanged - it may be outdated."
-        info "Re-run federver -> 16 -> 7 from the privcloud folder to replace it."
+        info "Re-run federver -> 16 -> 6 from the privcloud folder to replace it."
     else
         info "No disk-check is installed - nothing installed."
     fi
@@ -6261,7 +6261,7 @@ step_disk_monitor() {
     echo "$dry_out" | sed 's/^/    /'
     if (( dry_rc == 4 )); then
         fail "The monitor would be blind (see above) - disk-check NOT installed."
-        info "Run this from the repo checkout that holds your .env (federver -> 16 -> 7, or ~/privcloud/setup.sh on the server)."
+        info "Run this from the repo checkout that holds your .env (federver -> 16 -> 6, or ~/privcloud/setup.sh on the server)."
         _disk_check_existing_note
         return 1
     elif (( dry_rc != 0 && dry_rc != 1 )); then
@@ -7749,7 +7749,7 @@ _sync_show_status() {
         [[ -e /usr/local/bin/disk-check.sh ]]    && echo disk-check  # root 0700: -e, not -x
         true
     ' 2>/dev/null) || server_scripts=""
-    # immich-backup migrated from cron to systemd timer (federver → 16 → 6).
+    # immich-backup migrated from cron to systemd timer (federver → 16 → 5).
     # If the timer is present, prefer its OnCalendar over any legacy cron line.
     # Read OnCalendar via `systemctl cat` — `systemctl show -p OnCalendar` is
     # always empty (it isn't a show property), which is why this used to blank.
@@ -7995,27 +7995,6 @@ _sync_job_delete() {  # name type line
     ok "Deleted sync job '${name}'"
 }
 
-_sync_delete_job() {
-    echo ""
-    echo -e "  ${BOLD}Delete a sync job${NC}"
-    echo ""
-
-    if ! _sync_list_jobs; then
-        info "No sync jobs to delete."
-        return
-    fi
-
-    echo ""
-    echo -e "    ${BOLD}0)${NC} Back"
-    echo ""
-    read -p "  Pick a job [number]: " pick
-    [[ -z "$pick" || "$pick" == "0" ]] && return
-    if [[ ! "$pick" =~ ^[0-9]+$ ]] || (( pick < 1 || pick > ${#_sync_jobs[@]} )); then
-        fail "Invalid choice."
-        return
-    fi
-    _sync_job_delete "${_sync_jobs[$((pick-1))]}" "${_sync_job_types[$((pick-1))]}" "${_sync_job_lines[$((pick-1))]}"
-}
 # Path-picker helpers shared by step_sync (recurring sync jobs) and
 # _sync_one_time_backup (ad-hoc rsync). Set globals: local_path, server_path,
 # sources, copy_mode.
@@ -8608,24 +8587,28 @@ _sync_one_time_backup() {
 
 step_manage_sync() {
     echo ""
-    echo -e "  ${BOLD}1)${NC} Status                            ${DIM}← all scheduled tasks${NC}"
-    echo -e "  ${BOLD}2)${NC} Sync - New                        ${DIM}← transfer files, run now or schedule${NC}"
-    echo -e "  ${BOLD}3)${NC} Sync - Edit job                   ${DIM}← schedule, pause, run, log, delete${NC}"
-    echo -e "  ${BOLD}4)${NC} Sync - Delete a job"
-    echo -e "  ${BOLD}5)${NC} Backup - One-time                 ${DIM}← ad-hoc rsync, no schedule${NC}"
-    echo -e "  ${BOLD}6)${NC} Backup - Immich (scheduled)       ${DIM}← set up / status / run / remove (DB + photos)${NC}"
-    echo -e "  ${BOLD}7)${NC} Monitor - Disk space              ${DIM}← Kuma heartbeat every 5 min${NC}"
+    echo -e "  ${BOLD}1)${NC} Status                  ${DIM}← all scheduled tasks${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Sync ──${NC}"
+    echo -e "  ${BOLD}2)${NC} New                     ${DIM}← transfer files, run now or schedule${NC}"
+    echo -e "  ${BOLD}3)${NC} Edit job                ${DIM}← schedule, pause, run, log, delete${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Backup ──${NC}"
+    echo -e "  ${BOLD}4)${NC} One-time                ${DIM}← ad-hoc rsync, no schedule${NC}"
+    echo -e "  ${BOLD}5)${NC} Immich (scheduled)      ${DIM}← set up / status / run / remove (DB + photos)${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Monitor ──${NC}"
+    echo -e "  ${BOLD}6)${NC} Disk space              ${DIM}← Kuma heartbeat every 5 min${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [0-7]: " sync_choice
+    read -p "  Choice [0-6]: " sync_choice
     case $sync_choice in
         1) _sync_show_status ;;
         2) step_sync ;;
         3) _sync_edit_job ;;
-        4) _sync_delete_job ;;
-        5) _sync_one_time_backup ;;
-        6) _on_server step_immich_backup_menu ;;
-        7) _on_server step_disk_monitor ;;
+        4) _sync_one_time_backup ;;
+        5) _on_server step_immich_backup_menu ;;
+        6) _on_server step_disk_monitor ;;
         0) return 2 ;;
         *) fail "Invalid choice." ;;
     esac

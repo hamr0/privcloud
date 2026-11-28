@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Set up / Run now no longer report "stopped without a result" when the backup finishes in the same second the wait checks it.
+
 - **Set up no longer ends DONE when the first backup failed.** `federver -> 9 -> 8` now prints a warning and ends FAILED if its "Run the first backup now?" run fails; the schedule stays installed and the hints still print.
 
 - **A failed Google Takeout fix, a failed scheduled-backup Run now and a closed prompt no longer read as success or Back.** `federver -> 9 -> 6` passed the fix script's own exit code through, so a corrupt zip (unzip exits 2) showed as Back with no FAILED and no pause; any non-zero exit is now FAILED. `federver -> 16 -> 5 -> Run now` swallowed every failure and showed `DONE`; the menu now returns the action's own result. `_confirm_yn` treated end of input (Ctrl-D) as yes; it now answers no.

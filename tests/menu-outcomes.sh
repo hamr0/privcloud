@@ -115,5 +115,14 @@ OUT=$( ( _confirm_yn "Go?" <<<$'n\n' ) 2>&1 ); RC=$?
 check C4 "_confirm_yn n stays rc 1 (the callers turn it into 3)" '[ $RC = 1 ]'
 OUT=$( ( _two_sided_gate X "" "installed" true true true <<<$'1\n' ) 2>&1 ); RC=$?
 check C5 "a menu pick that runs an action is not Back (rc is the action's, 0 here)" '[ $RC = 0 ]'
+OUT=$( ( _confirm_yn "Go?" </dev/null ) 2>&1 ); RC=$?
+check C6 "_confirm_yn on EOF / Ctrl-D is rc 1, not yes" '[ $RC = 1 ]'
+# 16 -> 5 -> Run now: the action's own rc passes through (a failed run must not read as DONE)
+for r in 0 1 2 3; do
+  _immich_backup_run() { return $r; }
+  OUT=$( ( step_immich_backup_menu <<<$'3\n' ) 2>&1 ); RC=$?
+  check C7-$r "backup menu: Run now returning $r -> menu returns $r" "[ \$RC = $r ]"
+done
+unset -f _immich_backup_run
 
 check_total

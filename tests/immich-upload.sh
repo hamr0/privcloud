@@ -19,7 +19,7 @@ touch "$T/photos/trip/a.jpg" "$T/photos/b.mp4"
   for f in ok fail info warn _immich_up _immich_docker_group _immich_key_code _immich_key_ok _immich_key_fail _ask_path _confirm_yn step_immich_upload step_immich_fix_gp; do extract_fn "$f" "$SRC"; done
   printf '[ "$1" = --run ] && { "$2"; exit $?; }\n'
 } > "$T/app/run.sh"
-printf '#!/bin/bash\necho "fixgp $*" >> "$FIX_LOG"\n' > "$T/app/scripts/google-takeout-fix.sh"
+printf '#!/bin/bash\necho "fixgp $*" >> "$FIX_LOG"\nexit ${FIX_RC:-0}\n' > "$T/app/scripts/google-takeout-fix.sh"
 cat > "$T/bin/docker" <<'X'
 #!/bin/bash
 case "$1" in
@@ -79,6 +79,8 @@ go "$T/zips\ny\n" step_immich_fix_gp
 check 6c "fix-gp: zips found, summary, y -> scripts/google-takeout-fix.sh gets the path" '[ $RC = 0 ] && grep -qx "fixgp $T/zips" "$FIX_LOG" && [[ "$OUT" == *"Zips:    1 (2.0K)"* && "$OUT" == *"Output:  $T/zips/extracted"* && "$OUT" == *"Free:"* ]]'
 : > "$FIX_LOG"; go "$T/zips\nn\n" step_immich_fix_gp
 check 6d "fix-gp: n at the summary -> nothing run, nothing created" '[ $RC = 3 ] && [ ! -s "$FIX_LOG" ] && [ ! -e "$T/zips/extracted" ]'
+for r in 1 2 3; do FIX_RC=$r go "$T/zips\ny\n" step_immich_fix_gp
+check 6h-$r "fix-gp: the script exiting $r is FAILED (rc 1), never Back/Nothing changed" '[ $RC = 1 ]'; done; : > "$FIX_LOG"
 go "q\n" step_immich_fix_gp
 check 6e "fix-gp: q = back (rc 3), script not called" '[ $RC = 3 ] && [ ! -s "$FIX_LOG" ]'
 go "$T/photos\ny\n" step_immich_fix_gp

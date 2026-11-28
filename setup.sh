@@ -4094,7 +4094,8 @@ _ask_path() {
 }
 _confirm_yn() { # question
     local a
-    read -rp "  $1 [Y/n]: " a; [[ ! "$a" =~ ^[Nn] ]]
+    read -rp "  $1 [Y/n]: " a || return 1   # EOF / Ctrl-D is not a yes
+    [[ ! "$a" =~ ^[Nn] ]]
 }
 
 step_immich_install() {
@@ -4559,7 +4560,8 @@ step_immich_fix_gp() {
     fi
     _confirm_yn "Extract and fix now?" || return 3
 
-    bash "$(dirname "$_FV_SELF")/scripts/google-takeout-fix.sh" "$input_path"
+    # Any failure is rc 1 (FAILED): the script's own exit code (unzip's 2, 3) must not read as Back / Nothing changed.
+    bash "$(dirname "$_FV_SELF")/scripts/google-takeout-fix.sh" "$input_path" || return 1
 }
 
 # One-time Immich backup to a drive (federver -> 9 -> Backup - One-time -> Back up now). Asks the
@@ -5897,7 +5899,8 @@ _immich_backup_remove() {
 # (federver → 9 lists the same four actions flat and calls step_immich_backup /
 # _immich_backup_status / _immich_backup_run / _immich_backup_remove directly;
 # both drive the same single schedule.)
-# `|| rc=$?` on each action: a step returning 2/3 (Back / nothing changed) must not abort under set -e.
+# `|| rc=$?` on each action: a step returning non-zero must not abort under set -e; its rc is passed on
+# (1 = FAILED, 2 = Back, 3 = Nothing changed) so a failed Run now never shows DONE.
 step_immich_backup_menu() {
     echo ""
     echo -e "  ${BOLD}Scheduled Immich backup${NC}"
@@ -5918,8 +5921,7 @@ step_immich_backup_menu() {
         3) _immich_backup_run    || rc=$? ;;
         4) _immich_backup_remove || rc=$? ;;
     esac
-    (( rc == 2 || rc == 3 )) && return $rc   # backed out: say so; any other failure stays swallowed, as before
-    return 0
+    return $rc
 }
 
 # Print the disk-check script (stdout). $1 = Kuma push base URL, $2 = .env path.

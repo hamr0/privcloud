@@ -62,7 +62,7 @@ check 9a "no hardcoded /mnt/data example in the sync direction menu or the Immic
 # 10 Manage sync and backups (16): subheaders Sync / Backup / Monitor in order, items 1-6, no
 # "Delete a job" item (Delete lives under Edit job), and each choice reaches the right handler.
 (GREEN= RED= YELLOW= BLUE= BOLD= DIM= NC=; fail() { echo "FAIL: $*"; }
- eval "$(extract_fn step_manage_sync "$S")"; step_manage_sync <<<"0") 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' > "$T/sync16"
+ eval "$(extract_fn _menu_choice "$S")"; eval "$(extract_fn step_manage_sync "$S")"; step_manage_sync <<<"0") 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' > "$T/sync16"
 CHECK_DIAG='menu=$(paste -sd"|" "$T/sync16")'
 check 10a "16: Status, then subheaders Sync / Backup / Monitor in order, items 1-6 labelled, 0 Back" 'grep -E "^ +(──|[0-9]+\))" "$T/sync16" | sed -E "s/ +←.*//; s/^ +//; s/ +\$//" | paste -sd"|" - | grep -qxF "1) Status|── Sync ──|2) New|3) Edit job|── Backup ──|4) One-time|5) Immich (scheduled)|── Monitor ──|6) Disk space|0) Back" && extract_fn step_manage_sync "$S" | grep -qF "Choice [0-6]"'
 check 10b "16: no 'Delete a job' item and no leftover 'Sync - ' / 'Backup - ' / 'Monitor - ' labels" '! grep -qE "Delete a job|Sync - |Backup - |Monitor - " "$T/sync16"'
@@ -70,8 +70,8 @@ CHECK_DIAG=
 DISP=$( (GREEN= RED= YELLOW= BLUE= BOLD= DIM= NC=; fail() { echo "FAIL: $*"; }
  for f in _sync_show_status step_sync _sync_edit_job _sync_one_time_backup step_disk_monitor step_immich_backup_menu; do eval "$f() { echo CALLED:$f; }"; done
  _on_server() { echo "ON_SERVER:$1"; }
- eval "$(extract_fn step_manage_sync "$S")"
- for n in 1 2 3 4 5 6 7; do echo "[$n]"; step_manage_sync <<<"$n" | grep -E "CALLED|ON_SERVER|Invalid"; done) 2>&1 | paste -sd' ' -)
+ eval "$(extract_fn _menu_choice "$S")"; eval "$(extract_fn step_manage_sync "$S")"
+ for n in 1 2 3 4 5 6 7; do echo "[$n]"; step_manage_sync <<<"$n" 2>&1 | grep -E "CALLED|ON_SERVER|Invalid"; done) 2>&1 | paste -sd' ' -)
 CHECK_DIAG='dispatch: $DISP'
 check 10c "16: 1 Status, 2 New, 3 Edit job, 4 One-time -> _sync_one_time_backup, 5 -> server Immich backup menu, 6 -> server disk monitor, 7 invalid" '[ "$DISP" = "[1] CALLED:_sync_show_status [2] CALLED:step_sync [3] CALLED:_sync_edit_job [4] CALLED:_sync_one_time_backup [5] ON_SERVER:step_immich_backup_menu [6] ON_SERVER:step_disk_monitor [7] FAIL: Invalid choice." ]'
 CHECK_DIAG=

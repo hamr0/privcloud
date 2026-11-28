@@ -13,7 +13,7 @@ TODAY=$(date "+%a %b %-d")   # smbstatus fixtures are dated today: "since" shows
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/c" "$T/files/docs" "$T/files/media" "$T/files/My Pics" "$T/opt" "$T/mnt/usb/data" "$T/ro"
 BOLD=; DIM=; RED=; GREEN=; YELLOW=; BLUE=; NC=
-{ for f in ok fail info warn _shq _ts_ipv4 _ts_state _svc_power_body _svc_docker_fn _svc_power_all_body _svc_power \
+{ for f in ok fail info warn _menu_choice _shq _ts_ipv4 _ts_state _svc_power_body _svc_docker_fn _svc_power_all_body _svc_power \
            _svc_power_all _svc_power_remote _svc_power_all_remote _ps_autostart _env_get _container_gone _confirm_delete; do
     extract_fn "$f" "$SRC"; done
   extract_fn _drive_verdict "$SRC"; grep -E '^_DRIVE_ROOTS=' "$SRC"
@@ -149,7 +149,7 @@ check 1e3 "445 open only in public while the default zone is home: not flagged (
 reset; export FW_DOWN=1; run $'1\ny' 0 step_samba
 check 1f "firewalld unreadable: warns, continues to the folder prompt" '[[ "$OUT" == *"could not read the state"* && "$OUT" == *"Folder to share"* ]]'
 reset; run $'1\ny' 0 step_samba
-check 1g "Enter at first folder prompt cancels, nothing changed" '[ $RC = 0 ] && [[ "$OUT" == *"Cancelled. Nothing changed"* ]] && [ -z "$(RUNLINE)" ] && [ ! -e "$ENVF" ]'
+check 1g "Enter at first folder prompt cancels (rc 3: run_step says Nothing changed), nothing changed" '[ $RC = 3 ] && [ -z "$(RUNLINE)" ] && [ ! -e "$ENVF" ]'
 reset; run $'0\n' 0 step_samba
 check 1h "not set up submenu: Set up + Back only, with explanation" '[[ "$OUT" == *"Not set up yet"* && "$OUT" == *"1) Set up"* && "$OUT" != *"Manage folders"* ]]'
 reset; run $'1\ny' 0 step_samba
@@ -278,7 +278,7 @@ check 6l "old container cannot be removed: says it still runs the OLD settings" 
 
 # 7 manage password
 mkset; run $'3\n\n' 0 step_samba
-check 7a "Enter keeps the password, nothing recreated" '[[ "$OUT" == *"Password kept"* ]] && [ "$(RUNLINE | wc -l)" = 1 ] && [ "$(PWOF)" = FakePass0123456x ]'
+check 7a "Enter keeps the password (rc 3: nothing changed), nothing recreated" '[ $RC = 3 ] && [ "$(RUNLINE | wc -l)" = 1 ] && [ "$(PWOF)" = FakePass0123456x ]'
 check 7b "screen shows user, full password, phone steps" '[[ "$OUT" == *"User:      testuser"* && "$OUT" == *FakePass0123456x* && "$OUT" == *smb://100.99.99.99* && "$OUT" == *iPhone* ]]'
 mkset; run $'3\ng\n' 0 step_samba
 check 7c "g generates 16 alphanumeric, shown, applied; folders kept; re-enter notice" 'PW=$(PWOF); [[ "$PW" =~ ^[A-Za-z0-9]{16}$ && "$PW" != FakePass0123456x && "$OUT" == *"$PW"* && "$OUT" == *"re-enter"* ]] && [ "$(NSH)" = 2 ] && ! grep -qF "$PW" "$DOCKER_LOG"'
@@ -305,7 +305,7 @@ unset FAIL_RUN
 
 # 8 uninstall
 mkset; run $'7\n\n' 0 step_samba
-check 8a "blank confirm cancels" '[ -d "$T/c/samba" ] && [[ "$OUT" == *Cancelled* ]]'
+check 8a "blank confirm cancels (rc 3)" '[ -d "$T/c/samba" ] && [ $RC = 3 ]'
 mkset; run $'7\nsamb\n' 0 step_samba
 check 8b "mismatch cancels" '[ -d "$T/c/samba" ] && [[ "$OUT" == *"did not match"* ]]'
 mkset; run $'7\nsamba\n' 0 step_samba
@@ -375,7 +375,7 @@ check 11e "submenu Connected parses the real format: name, both shares, earliest
 # 12 what Set up installs, up front; image download
 reset; run $'1\nn' 0 step_samba
 check 12a "header lists what is installed (image from _SMB_IMAGE), before anything runs" '[[ "$OUT" == *"What Set up installs:"* && "$OUT" == *"container \"samba\""* && "$OUT" == *"image $_SMB_IMAGE, downloaded now"* && "$OUT" == *"/opt/samba"*"root only"* && "$OUT" == *"no dnf packages"* && "$OUT" == *"Start All / Stop All"* && "$OUT" == *"Continue? [Y/n]"* && "$OUT" != *"Tailscale connected"* ]]'
-check 12b "n = back, nothing changed, no checks, nothing written or run" '[ $RC = 0 ] && [[ "$OUT" == *"Cancelled. Nothing changed"* ]] && [ -z "$(RUNLINE)" ] && [ ! -e "$ENVF" ] && ! grep -q "pull\|image" "$DOCKER_LOG"'
+check 12b "n = back (rc 3), nothing changed, no checks, nothing written or run" '[ $RC = 3 ] && [ -z "$(RUNLINE)" ] && [ ! -e "$ENVF" ] && ! grep -q "pull\|image" "$DOCKER_LOG"'
 reset; export NO_IMAGE=1; run "$SI"$'\n' 0 step_samba
 check 12c "image missing: 'Downloading Samba image...' then pull, before run" '[[ "$OUT" == *"Downloading Samba image..."* ]] && [ "$(grep -n "^docker pull" "$DOCKER_LOG" | cut -d: -f1)" -lt "$(grep -n "^docker run" "$DOCKER_LOG" | cut -d: -f1)" ] && [[ "$OUT" == *"File sharing set up"* ]]'
 reset; run "$SI"$'\n' 0 step_samba
@@ -443,7 +443,7 @@ reset; mkdir -p "$T/mnt/usb/data2"
 run $'1\ny'"$T/mnt/usb/data"$'\n'"$T/mnt/usb/data2"$'\n\nFakePass0123456x\nFakePass0123456x\n' 0 step_samba; run $'7\nsamba\n' 0 step_samba
 export FM_MODE=root; : > "$DOCKER_LOG"; cp "$ENVF" "$T/env.before"; cp "$SHF" "$T/sh.before"
 run $'1\nyyyy\n' 0 step_samba
-check 14n "Reuse, drop every saved folder, Enter at 'Folder to share': cancelled, config byte-identical, no rm/run" '[ $RC = 0 ] && [[ "$OUT" == *"No saved folder left"* && "$OUT" == *"Cancelled. Nothing changed."* && "$OUT" != *"File sharing set up"* ]] && ! grep -q "^docker rm\|^docker run" "$DOCKER_LOG" && cmp -s "$ENVF" "$T/env.before" && cmp -s "$SHF" "$T/sh.before"'
+check 14n "Reuse, drop every saved folder, Enter at 'Folder to share': cancelled, config byte-identical, no rm/run" '[ $RC = 3 ] && [[ "$OUT" == *"No saved folder left"* && "$OUT" != *"File sharing set up"* ]] && ! grep -q "^docker rm\|^docker run" "$DOCKER_LOG" && cmp -s "$ENVF" "$T/env.before" && cmp -s "$SHF" "$T/sh.before"'
 rmdir "$T/mnt/usb/data2"
 # a broken saved folder must not block Stop/Start/Restart/Show password/Uninstall (none may go through _smb_apply)
 mkusb; export FM_MODE=root; : > "$DOCKER_LOG"; run $'5\n' 0 step_samba
@@ -453,7 +453,7 @@ check 14j "broken saved folder: Start works, no rm/run" '[ $RC = 0 ] && [[ "$OUT
 : > "$DOCKER_LOG"; run $'6\n' 0 step_samba
 check 14k "broken saved folder: Restart works, no rm/run" '[ $RC = 0 ] && [[ "$OUT" == *"Restarted."* ]] && ! grep -q "^docker rm\|^docker run" "$DOCKER_LOG"'
 : > "$DOCKER_LOG"; run $'3\n\n' 0 step_samba
-check 14l "broken saved folder: Show password (Enter = keep) works, no rm/run" '[ $RC = 0 ] && [[ "$OUT" == *FakePass0123456x* && "$OUT" == *"Password kept"* ]] && ! grep -q "^docker rm\|^docker run" "$DOCKER_LOG"'
+check 14l "broken saved folder: Show password (Enter = keep) works (rc 3: nothing changed), no rm/run" '[ $RC = 3 ] && [[ "$OUT" == *FakePass0123456x* ]] && ! grep -q "^docker rm\|^docker run" "$DOCKER_LOG"'
 : > "$DOCKER_LOG"; run $'7\nsamba\n' 0 step_samba
 check 14m "broken saved folder: Uninstall works (container gone, config kept), no run" '[ $RC = 0 ] && [[ "$OUT" == *"File sharing removed"* ]] && [ ! -d "$T/c/samba" ] && ! grep -q "^docker run" "$DOCKER_LOG" && [ -e "$ENVF" ]'
 mkset; rm -rf "$T/files/media"; : > "$DOCKER_LOG"; run $'3\ng\n' 0 step_samba; mkdir -p "$T/files/media"

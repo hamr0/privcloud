@@ -16,7 +16,7 @@ mkdir -p "$T/bin" "$T/home/.local/bin" "$T/home/.local/share/sync-jobs"
 BOLD=; DIM=; RED=; GREEN=; YELLOW=; BLUE=; NC=
 CR=$'\033[R]'; CY=$'\033[Y]'   # status() swaps these in for RED/YELLOW
 
-{ for f in ok fail info warn ssh _shq; do extract_fn "$f" "$SRC"; done   # ssh may be missing in an old copy: skipped
+{ for f in ok fail info warn ssh _shq _menu_choice; do extract_fn "$f" "$SRC"; done   # ssh may be missing in an old copy: skipped
   grep -E "^MIRROR_WIPE_MIN=|^MIRROR_MEASURE_MAX=|^_DRIVE_ROOTS=|^_RSYNC_FLAGS=|^_SSH_OPTS=|^export RSYNC_RSH=|^_SYNC_REC_KEYS=" "$SRC"
   for f in _drive_verdict _existing_ancestor _dest_drive_verdict _drive_mount_point _dest_check _require_dest_drive _mirror_guard _mirror_refuse _mirror_flush _mirror_ask _mirror_banner _mirror_dry_cmd _rsync_with \
            _mirror_scan _mirror_wipe_sized _mirror_preview _mirror_measure _size_h _commas _tick _mirror_delete_q _mirror_confirm _src_size _mirror_gate _sync_mode_cell _sync_result_text _sync_last_result _sync_change_mode \

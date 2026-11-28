@@ -15,7 +15,7 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/nolap"
 BOLD= DIM= RED= GREEN= YELLOW= BLUE= NC=
 ok()   { echo "O: $1"; }; fail() { echo "F: $1"; }; info() { echo "I: $1"; }; warn() { echo "W: $1"; }
-for f in _server_probe _syncthing_server_probe _two_sided_gate step_syncthing; do extract_fn "$f" "$SRC"; done > "$T/fn.sh"
+for f in _menu_choice _server_probe _syncthing_server_probe _two_sided_gate step_syncthing; do extract_fn "$f" "$SRC"; done > "$T/fn.sh"
 source "$T/fn.sh"
 _is_server() { return 1; }
 _syncthing_install_laptop() { echo "CALLED install-laptop" >> "$T/calls"; }
@@ -66,7 +66,7 @@ check 4 "not installed on server, laptop installed: still offers to install the 
 gate 0 y
 check 5 "not installed anywhere: still offers the install (y installs the laptop side)" '[[ "$OUT" == *"isn'"'"'t installed"* ]] && grep -q "CALLED install-laptop" "$T/calls"'
 ST_EXISTS=running gate 1 0
-check 6 "running on both: gate passes, shows the unified Laptop/Server status" '[ $RC = 0 ] && [[ "$OUT" == *"── Server ──"* && "$OUT" != *"Install the missing side"* && "$OUT" != *"Cannot"* ]]'
+check 6 "running on both: gate passes, shows the unified Laptop/Server status" '[ $RC = 2 ] && [[ "$OUT" == *"── Server ──"* && "$OUT" != *"Install the missing side"* && "$OUT" != *"Cannot"* ]]'
 ST_EXISTS=stopped gate 1 0
 check 7 "stopped on server + laptop installed: gate passes" '[[ "$OUT" == *"── Server ──"* && "$OUT" != *"Install the missing side"* ]]'
 

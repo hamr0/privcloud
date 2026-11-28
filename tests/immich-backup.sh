@@ -22,7 +22,7 @@ printf 'UPLOAD_LOCATION=%s/up\nDB_DATA_LOCATION=%s/db\nDB_PASSWORD=secret\n' "$T
 rw() { sed -e "s|/usr/local/bin/immich-backup.sh|$BIN|g" -e "s|/var/log/immich-backup.log|$LOG|g" \
            -e "s|/etc/systemd/system/|$UNITS/|g" -e "s|/etc/immich-backup.conf|$CONF|g"; }
 fns() { local f; for f in "$@"; do extract_fn "$f" "$SRC" | rw; done; }
-FNS="ok fail info warn _confirm_yn _env_get _env_quote _data_defaults _drive_verdict _existing_ancestor _dest_drive_verdict _cron_cmd _cron_get _cron_drop _cron_set _immich_backup_script _immich_backup_conf _immich_backup_outdated _immich_cron_lines _configured_backup_dir _pick_backup_default step_immich_backup _immich_backup_run _immich_backup_wait _immich_backup_status _sched_text _when_short _immich_backup_remove _immich_docker_group _compose step_immich_backup_once _immich_once_wait _commas _tick _immich_once_result _dur_h _size_h _mirror_guard _mirror_refuse _mirror_flush _mirror_ask _mirror_banner _mirror_dry_cmd _rsync_with _mirror_scan _mirror_wipe_sized _mirror_preview _mirror_delete_q _mirror_confirm _mirror_gate _shq"
+FNS="ok fail info warn _menu_choice _confirm_yn _env_get _env_quote _data_defaults _drive_verdict _existing_ancestor _dest_drive_verdict _cron_cmd _cron_get _cron_drop _cron_set _immich_backup_script _immich_backup_conf _immich_backup_outdated _immich_cron_lines _configured_backup_dir _pick_backup_default step_immich_backup _immich_backup_run _immich_backup_wait _immich_backup_status _sched_text _when_short _immich_backup_remove _immich_docker_group _compose step_immich_backup_once _immich_once_wait _commas _tick _immich_once_result _dur_h _size_h _mirror_guard _mirror_refuse _mirror_flush _mirror_ask _mirror_banner _mirror_dry_cmd _rsync_with _mirror_scan _mirror_wipe_sized _mirror_preview _mirror_delete_q _mirror_confirm _mirror_gate _shq"
 mkrun() {  # rebuild run.sh from the CURRENT $SRC (functions that do not exist yet are skipped)
   {
     printf '#!/bin/bash\nGREEN= RED= YELLOW= BOLD= DIM= NC= BLUE=\nDRY_RUN=0\nMIRROR_WIPE_MIN=1000\n_FV_SELF=%q\n' "$T/app/setup.sh"
@@ -148,7 +148,7 @@ printf 'Sat Nov 28 03:00:01 UTC 2026: Backup FAILED (exit 1) — systemd will re
 go "" _immich_backup_status
 check 3c "Status: a FAILED line shows as failed" '[[ "$OUT" == *"✗ failed"* ]]'
 go "n\n" _immich_backup_remove
-check 3d "Remove, answer n: kept, rc 2, timer and script still there" '[ $RC = 2 ] && [ -e "$UNITS/immich-backup.timer" ] && [ -e "$BIN" ]'
+check 3d "Remove, answer n: kept, rc 3 (Nothing changed), timer and script still there" '[ $RC = 3 ] && [ -e "$UNITS/immich-backup.timer" ] && [ -e "$BIN" ]'
 go "y\n" _immich_backup_remove
 check 3e "Remove, y: timer, service, script gone; backup files stay" '[ $RC = 0 ] && [ ! -e "$UNITS/immich-backup.timer" ] && [ ! -e "$BIN" ] && [ -f "$DEST/immich/photos/library/thumbs/keep.jpg" ] && [[ "$OUT" == *"removed"* ]]'
 go "" _immich_backup_remove
@@ -278,11 +278,11 @@ rm -f "$COMPOSE_UP"; : > "$PG_UP"
 one_fresh; go "\n$T/nodir\n" step_immich_backup_once
 check 7q "destination that is not a directory: rc 1, nothing copied" '[ $RC = 1 ] && [[ "$OUT" == *"Not a valid directory"* ]] && [ ! -s "$RS_LOG" ]'
 go "\n$ONE\n\nn\n" step_immich_backup_once
-check 7r "answering n cancels: rc 0, nothing copied" '[ $RC = 0 ] && [[ "$OUT" == *"Cancelled"* ]] && [ ! -s "$RS_LOG" ] && [ ! -e "$ONE/immich" ]'
+check 7r "answering n cancels: rc 3, nothing copied" '[ $RC = 3 ] && [ ! -s "$RS_LOG" ] && [ ! -e "$ONE/immich" ]'
 go "0\n" step_immich_backup_once
 check 7s "0 = Back: rc 2, nothing copied" '[ $RC = 2 ] && [ ! -s "$RS_LOG" ]'
 go "9\n" step_immich_backup_once
-check 7t "invalid scope: rc 1" '[ $RC = 1 ] && [[ "$OUT" == *"Invalid choice"* ]]'
+check 7t "invalid scope: Invalid choice, asked again (input ends = Back, rc 2)" '[ $RC = 2 ] && [[ "$OUT" == *"Invalid choice"* ]]'
 mv "$T/app/.env" "$T/app/.env.bak"; go "\n" step_immich_backup_once
 check 7u "no .env (not installed): rc 1 with the install hint" '[ $RC = 1 ] && [[ "$OUT" == *"federver -> 9 -> Install"* ]]'
 mv "$T/app/.env.bak" "$T/app/.env"
@@ -293,23 +293,23 @@ go "\n$ONE\ndelete\ny\n" step_immich_backup_once
 check 7v "mirror: guard, preview of the deletion, y: rsync --delete runs, the stray file at the destination is gone" '[ $RC = 0 ] && [[ "$OUT" == *"1 file would be deleted at $ONE/immich/photos"* && "$OUT" == *"Mode: mirror"* && "$OUT" == *"Delete these 1 file and copy? [y/N]"* ]] && grep -q -- "--delete" "$RS_LOG" && [ ! -e "$ONE/immich/photos/stray" ] && [ -f "$ONE/immich/photos/library/u1/a.jpg" ]'
 one_fresh; mkdir -p "$ONE/immich/photos"; echo stray > "$ONE/immich/photos/stray"
 go "\n$ONE\ndelete\n\n" step_immich_backup_once
-check 7w "mirror, Enter at the deletion question: cancelled, rc 2, nothing deleted or copied" '[ $RC = 2 ] && [ -e "$ONE/immich/photos/stray" ] && [ ! -e "$ONE/immich/photos/library" ] && [[ "$OUT" == *"Cancelled - nothing changed"* ]]'
+check 7w "mirror, Enter at the deletion question: cancelled, rc 3, nothing deleted or copied" '[ $RC = 3 ] && [ -e "$ONE/immich/photos/stray" ] && [ ! -e "$ONE/immich/photos/library" ] && [[ "$OUT" == *"Cancelled - nothing changed"* ]]'
 one_fresh; mkdir -p "$ONE/immich/photos"; echo stray > "$ONE/immich/photos/stray"
 go "\n$ONE\nno thanks\n" step_immich_backup_once
 check 7x "anything but the word delete = append: nothing deleted" '[ $RC = 0 ] && [ -e "$ONE/immich/photos/stray" ] && ! grep -q -- --delete "$RS_LOG" && [[ "$OUT" == *"Append only"* ]]'
 one_fresh; rm -rf "$T/up"; mkdir -p "$T/up"; mkdir -p "$ONE/immich/photos"; echo precious > "$ONE/immich/photos/stray"
 go "\n$ONE\ndelete\ny\n" step_immich_backup_once
-check 7y "mirror with an EMPTY source: refused up front, rc 2, destination untouched" '[ $RC = 2 ] && [[ "$OUT" == *"Refused"* ]] && [ "$(cat "$ONE/immich/photos/stray")" = precious ]'
+check 7y "mirror with an EMPTY source: refused up front, rc 3, destination untouched" '[ $RC = 3 ] && [[ "$OUT" == *"Refused"* ]] && [ "$(cat "$ONE/immich/photos/stray")" = precious ]'
 one_fresh; rm -rf "$T/up"; mkdir -p "$ONE/immich/photos"; echo precious > "$ONE/immich/photos/stray"
 go "\n$ONE\ndelete\ny\n" step_immich_backup_once
-check 7z "mirror with a MISSING source: refused, destination untouched" '[ $RC = 2 ] && [[ "$OUT" == *"Refused"* ]] && [ "$(cat "$ONE/immich/photos/stray")" = precious ]'
+check 7z "mirror with a MISSING source: refused (rc 3), destination untouched" '[ $RC = 3 ] && [[ "$OUT" == *"Refused"* ]] && [ "$(cat "$ONE/immich/photos/stray")" = precious ]'
 # a source on a drive that is not mounted (bare folder on the system disk)
 stub_findmnt ok "$T/mnt/usb" /dev/sdb1 bare / /dev/sda2
 one_fresh; mkdir -p "$T/mnt/usb/photos/library"; echo m > "$T/mnt/usb/photos/library/m.jpg"
 printf 'UPLOAD_LOCATION=%s/mnt/usb/photos\nDB_DATA_LOCATION=%s/db\nDB_PASSWORD=secret\n' "$T" "$T" > "$T/app/.env"
 mkdir -p "$ONE/immich/photos"; echo precious > "$ONE/immich/photos/stray"
 FM_MODE=bare go "\n$ONE\ndelete\ny\n" step_immich_backup_once
-check 7aa "mirror with the source drive NOT mounted: refused (interactive), destination untouched" '[ $RC = 2 ] && [[ "$OUT" == *"Refused"* ]] && [ "$(cat "$ONE/immich/photos/stray")" = precious ]'
+check 7aa "mirror with the source drive NOT mounted: refused (interactive, rc 3), destination untouched" '[ $RC = 3 ] && [[ "$OUT" == *"Refused"* ]] && [ "$(cat "$ONE/immich/photos/stray")" = precious ]'
 FM_MODE=ok go "\n$ONE\ndelete\ny\n" step_immich_backup_once
 check 7ab "same source on a mounted drive: the mirror goes ahead" '[ $RC = 0 ] && [ ! -e "$ONE/immich/photos/stray" ] && [ -f "$ONE/immich/photos/library/m.jpg" ]'
 # the script refuses on its own (defence in depth) when called directly
@@ -364,9 +364,9 @@ check 8i "Status after a good run: no refusal line" '[[ "$OUT" != *"Last run: Ba
 #       nothing created before the confirm ──
 NEWD=$T/drive/newdest
 fresh; rm -rf "$NEWD" "$T/sudo.log"; go "$NEWD\ny\n1\nn\n" step_immich_backup
-check 9a "Set up, n at the final confirm: nothing created (no mkdir, no unit, no script), rc 0, summary shown first" '[ $RC = 0 ] && [ ! -e "$NEWD" ] && ! grep -q "mkdir" "$T/sudo.log" 2>/dev/null && [ ! -e "$BIN" ] && [ ! -e "$UNITS/immich-backup.timer" ] && [[ "$OUT" == *"Backup schedule summary"* && "$OUT" == *"Destination: $NEWD"* && "$OUT" == *"Retention:"* && "$OUT" == *Cancelled* ]]'
+check 9a "Set up, n at the final confirm: nothing created (no mkdir, no unit, no script), rc 3, summary shown first" '[ $RC = 3 ] && [ ! -e "$NEWD" ] && ! grep -q "mkdir" "$T/sudo.log" 2>/dev/null && [ ! -e "$BIN" ] && [ ! -e "$UNITS/immich-backup.timer" ] && [[ "$OUT" == *"Backup schedule summary"* && "$OUT" == *"Destination: $NEWD"* && "$OUT" == *"Retention:"* ]]'
 fresh; rm -rf "$NEWD" "$T/sudo.log"; go "q\n" step_immich_backup
-check 9b "Set up: q at the destination = back (rc 2), nothing created" '[ $RC = 2 ] && [ ! -e "$NEWD" ] && [ ! -e "$BIN" ]'
+check 9b "Set up: q at the destination = back (rc 3), nothing created" '[ $RC = 3 ] && [ ! -e "$NEWD" ] && [ ! -e "$BIN" ]'
 fresh; rm -rf "$NEWD"; go "$NEWD\ny\n1\n\nn\n" step_immich_backup
 check 9c "Set up, y at the confirm: now it is created (mkdir after the summary)" '[ $RC = 0 ] && [ -d "$NEWD" ] && [ -x "$BIN" ]'
 fresh; setup_sched "2\n1"
@@ -374,13 +374,13 @@ go "\ny\n\n\n\nn\n" step_immich_backup
 check 9d "Set up again with a weekly schedule: shows the current one; Enter keeps destination, cadence and day (still Sun, 21 days)" '[ $RC = 0 ] && [[ "$OUT" == *"Current schedule: weekly Sun 03:00 -> $DEST"* ]] && grep -q "OnCalendar=Sun \*-\*-\* 03:00:00" "$UNITS/immich-backup.timer" && [ "$(_env() { sed -n "s/^RETENTION_DAYS=//p" "$CONF"; }; _env)" = 21 ]'
 check 9e "prompts: destination says 'Enter keeps it' when one exists, 'q = back' always (read -p is silent off a tty: source checked)" 'extract_fn step_immich_backup "$SRC" | grep -q "Enter keeps it: " && extract_fn step_immich_backup "$SRC" | grep -q "q = back" && extract_fn step_immich_backup "$SRC" | grep -q "Enter keeps the current"'
 fresh; setup_sched; : > "$T/systemctl.log"; go "n\n" _immich_backup_run
-check 9f "Run now: shows destination and last run, n = nothing started" '[ $RC = 0 ] && [[ "$OUT" == *"Destination: $DEST"* && "$OUT" == *"Last run:"* && "$OUT" == *Cancelled* ]] && [ ! -s "$T/systemctl.log" ]'
+check 9f "Run now: shows destination and last run, n = nothing started (rc 3)" '[ $RC = 3 ] && [[ "$OUT" == *"Destination: $DEST"* && "$OUT" == *"Last run:"* ]] && [ ! -s "$T/systemctl.log" ]'
 go "\n" _immich_backup_run
 check 9g "Run now: Enter = start" '[ $RC = 0 ] && grep -q "start --no-block immich-backup.service" "$T/systemctl.log"'
 one_fresh; go "\n$ONE\n\n\n" step_immich_backup_once
 check 9h "one-time: summary (scope, destination, mode) is printed before the single Start question" '[ $RC = 0 ] && [[ "$OUT" == *"Backup summary"* && "$OUT" == *"Scope:        Photos + database"* && "$OUT" == *"Mode:         append only"* ]]'
 one_fresh; go "\n$ONE\n\nn\n" step_immich_backup_once
-check 9i "one-time: mode answered first, then ONE Start question; n = nothing created at the destination" '[ $RC = 0 ] && [ ! -e "$ONE/immich" ] && [ ! -s "$RS_LOG" ]'
+check 9i "one-time: mode answered first, then ONE Start question; n = nothing created at the destination (rc 3)" '[ $RC = 3 ] && [ ! -e "$ONE/immich" ] && [ ! -s "$RS_LOG" ]'
 one_fresh; go "q\n" step_immich_backup_once
 check 9j "one-time: q at the scope = back (rc 2)" '[ $RC = 2 ]'
 

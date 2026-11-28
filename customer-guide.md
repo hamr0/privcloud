@@ -1138,7 +1138,7 @@ When run directly on the server, option 13 opens a server-only submenu instead.
 
 ## Manage sync
 
-`federver` → **14** (from laptop, exit SSH first). One-shot file transfers, scheduled sync jobs, and ad-hoc backups between laptop and server via rsync over SSH.
+`federver` → **16** (from laptop, exit SSH first). One-shot file transfers, scheduled sync jobs, and ad-hoc backups between laptop and server via rsync over SSH.
 
 ### What it does
 
@@ -1323,7 +1323,7 @@ Use the server's local IP, not `localhost` (Uptime Kuma runs in Docker).
 | Check disk space | `df -h` | Monthly |
 | Check disk alerts | `cat /var/log/disk-check.last` (last run), `cat /var/log/disk-check.log` (alert history) | After alerts |
 | Check backup logs | `cat /var/log/immich-backup.log` | After issues |
-| Manage sync and backups | `federver` → **14** (from laptop) | As needed |
+| Manage sync and backups | `federver` → **16** (from laptop) | As needed |
 
 ### Kernel updates
 

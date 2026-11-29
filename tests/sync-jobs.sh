@@ -424,6 +424,13 @@ mk; step_sync_stubs; run "1\n\n" step_sync
 check 8p "step_sync upload: append shows no banner" '[[ "$OUT" != *"$BAN"* && "$OUT" == *"EXEC upload $T/s $T/d contents append" ]]'
 mk; step_sync_stubs; run "2\ndelete\n" step_sync
 check 8q "step_sync download: a mirror shows the banner too (source/destination as picked)" '[[ "$OUT" == *"$BAN"* && "$OUT" == *"EXEC download $T/d $T/s contents mirror" ]]'
+# Delete -> Server: the picked path reaches the remote `sudo rm -rf` as ONE argument (real rm on a sandbox path, ssh stub runs it locally)
+mk; _pick_server_path() { server_path="$T/it's; touch $T/pwned"; }; mkdir -p "$server_path"; _pick_server_path
+run "3\n2\ny" step_sync
+check 8v "step_sync delete on server: a path with ' and '; touch' is removed as one name, nothing else runs" '[ $RC = 0 ] && [ ! -e "$T/it'"'"'s; touch $T/pwned" ] && [ ! -e "$T/pwned" ]'
+mk; _pick_server_path() { server_path="$T/my dir"; }; mkdir -p "$T/my dir" "$T/my" "$T/dir"
+run "3\n2\ny" step_sync
+check 8w "step_sync delete on server: a path with a space removes that folder only" '[ $RC = 0 ] && [ ! -e "$T/my dir" ] && [ -d "$T/my" ] && [ -d "$T/dir" ]'
 fi
 
 # ── 9  converting old job scripts (the only code that reads one) ─────────

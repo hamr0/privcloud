@@ -8703,7 +8703,7 @@ step_sync() {
                     read -p "  Are you sure? [y/N] " -n 1 -r
                     echo ""
                     [[ ! $REPLY =~ ^[Yy]$ ]] && return 3
-                    ssh -t "$SERVER_USER@$SERVER_IP" "sudo rm -rf '$del_path'" || { fail "Delete failed."; return 1; }
+                    ssh -t "$SERVER_USER@$SERVER_IP" "sudo rm -rf $(_shq "$del_path")" || { fail "Delete failed."; return 1; }
                     ;;
             esac
 

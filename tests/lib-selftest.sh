@@ -74,6 +74,13 @@ check 3b "FILE and SETUP_SH omitted: defaults to the repo's setup.sh" '[ $RC = 0
 # check / check_total
 OUT=$(bash -c '. "$1"; RC=7 X=q CHECK_DIAG="rc=\$RC x=\$X"; check a "good" true; check b "bad" false; check_total; echo "st=$?"' _ "${LIB:-$H/lib.sh}")
 check 4a "check: PASS line, FAIL line with the lazily expanded diag, TOTAL line, nonzero status" '[[ "$OUT" == *"PASS  a  good"* && "$OUT" == *"FAIL  b  bad  [rc=7 x=q]"* && "$OUT" == *"TOTAL: 1 passed, 1 failed"* && "$OUT" == *"st=1" ]]'
+# 4c: the FAIL path judged WITHOUT check() (a check() that can never fail would pass every check() above): the
+# literal output of the 4a run, by plain [[ ]], and the count it ends on. A miss is counted here, by hand.
+if [[ "$OUT" == *"PASS  a  good"* && "$OUT" == *"FAIL  b  bad  [rc=7 x=q]"* && "$OUT" != *"PASS  b"* && "$OUT" == *"TOTAL: 1 passed, 1 failed"* && "$OUT" == *"st=1" ]]; then
+  echo "PASS  4c  check on a false condition: FAIL line, no PASS line for it, failure counted, nonzero status (plain [[ ]], not check)"; PASS=$((PASS+1))
+else
+  echo "FAIL  4c  check on a false condition did not fail: $OUT"; FAILN=$((FAILN+1))
+fi
 OUT=$(bash -c '. "$1"; check a "good" true; check_total; echo "st=$?"' _ "${LIB:-$H/lib.sh}")
 check 4b "check_total on all-pass: status 0, FAIL line without diag has no brackets" '[[ "$OUT" == *"TOTAL: 1 passed, 0 failed"* && "$OUT" == *"st=0" ]]'
 

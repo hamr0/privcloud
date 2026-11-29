@@ -6,19 +6,25 @@
 # helpers: no sudo, no network, no real cron, no real fstab or logs.
 # SETUP_SH=<file> tests another copy of setup.sh (used for mutation checks).
 H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$H/lib.sh"
 SRC=${SETUP_SH:-$H/../setup.sh}
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/log" "$T/tmpd"
 export TMPDIR=$T/tmpd   # mktemp in the installer lands here so leaks are visible
-# Only the generator (up to step_disk_monitor); its heredoc has col-0 '}' lines.
-awk '/^_disk_check_script\(\)/{p=1} p{print} p&&/^DISKEOF/{d=1} d&&/^}/{exit}' "$SRC" > "$T/gen.sh"   # ends at the function's own closing brace
+# Only the generator; its heredoc has col-0 '}' lines (extract_fn skips heredoc bodies).
+extract_fn _disk_check_script "$SRC" > "$T/gen.sh"
+extract_fn _drive_verdict "$SRC" >> "$T/gen.sh"; grep -E '^_DRIVE_ROOTS=' "$SRC" >> "$T/gen.sh"
 source "$T/gen.sh"
+PROD_ROOTS=$_DRIVE_ROOTS
+_DRIVE_ROOTS="$T/mnt $T/media"   # the sandbox stands in for /mnt and /media (generated into the script as DRIVE_ROOTS)
 cat > "$T/bin/findmnt" <<'X'
 #!/bin/bash
-p="${@: -1}"; best=/
-while read -r m; do case "$p" in "$m"|"$m"/*) [ ${#m} -gt ${#best} ] && best=$m;; esac; done < "$FM_MAP"
-echo "$best"
+# $FM_MAP lines: "<mountpoint> [<source>]" (source defaults to a real /dev/ disk). Answers
+# TARGET or SOURCE for the longest mountpoint holding the path (last arg); / when none.
+p="${@: -1}"; best=/; src=/dev/fake-root
+while read -r m s; do case "$p" in "$m"|"$m"/*) if [ ${#m} -gt ${#best} ]; then best=$m; src=${s:-/dev/fake-disk}; fi;; esac; done < "$FM_MAP"
+case "$*" in *SOURCE*) echo "$src" ;; *) echo "$best" ;; esac
 X
 cat > "$T/bin/df" <<'X'
 #!/bin/bash
@@ -46,12 +52,11 @@ printf '%s' "$DOCKER_OUT"
 X
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" CURL_LOG=$T/curl.log FM_MAP=$T/fm DF_MAP=$T/df.map
-PASS=0; FAILN=0
 gen() { # envfile [url] -> $T/dc.sh
   _disk_check_script "${2:-http://example.invalid/api/push/SECRETTOKEN}" "$1" | sed "s#/var/log/disk-check#$T/log/dc#g; s#FSTAB=\"/etc/fstab\"#FSTAB=\"$T/fstab\"#" > "$T/dc.sh"; }
 reset() { rm -f "$T"/log/* "$CURL_LOG"; : > "$T/fm"; : > "$T/fstab"; printf '/ 40\n' > "$DF_MAP"; unset CURL_RC CURL_SLEEP; }
-check() { # id desc cond(true/false)
-  if eval "$3"; then echo "PASS  $1  $2"; PASS=$((PASS+1)); else echo "FAIL  $1  $2  [rc=$RC state='$(cat $T/log/dc.last 2>/dev/null)' curl='$(cat $CURL_LOG 2>/dev/null)' out='$OUT']"; FAILN=$((FAILN+1)); fi; }
+# tmpd = what the installer's mktemp left in $TMPDIR (name size mtime), so a flaky leak check explains itself.
+CHECK_DIAG="rc=\$RC tmpd='\$(find \$T/tmpd -mindepth 1 -printf '%P %sB %TT; ' 2>&1)' state='\$(cat \$T/log/dc.last 2>/dev/null)' curl='\$(cat \$CURL_LOG 2>/dev/null)' out='\$OUT'"
 run() { OUT=$(bash "$T/dc.sh" 2>&1); RC=$?; }
 mkenv() { printf '%s\n' "$@" > "$T/env"; }
 D=$T/mnt/federver; mkdir -p "$D" "$T/other"
@@ -61,14 +66,16 @@ reset; gen /nonexistent/.env; OUT=$(DISKCHECK_DRYRUN=1 bash "$T/dc.sh" 2>&1); RC
 check 1a "install dry-run, wrong .env path -> rc4 'config not found', no writes/curl" '[ $RC = 4 ] && [[ "$OUT" == *"config not found: /nonexistent/.env"* ]] && [ ! -e $T/log/dc.last ] && [ ! -e $CURL_LOG ]'
 # 1b step_disk_monitor end-to-end with wrong location: refuses, installs nothing
 mkdir -p "$T/copy"
-awk '/^_disk_check_script\(\)/{p=1} p && /^step_/ && !/^step_disk_monitor\(\)/{exit} p{print} /^step_disk_monitor\(\)/{d=1} d&&/^}/{exit}' "$SRC" > "$T/copy/setup.sh"   # ends with step_disk_monitor (or at the next step_* if renamed); no .env beside it
+for f in _disk_check_script _disk_check_existing_note _disk_check_url_from_script _disk_check_url_from_kuma _disk_check_remove \
+         _disk_check_last_age _disk_check_current step_disk_monitor; do extract_fn "$f" "$SRC"; done > "$T/copy/setup.sh"   # no .env beside it
 cat > "$T/step.sh" <<'X'
 info(){ echo "I:$*"; }; warn(){ echo "W:$*"; }; fail(){ echo "F:$*"; }; ok(){ echo "O:$*"; }
 YELLOW= NC= BLUE= BOLD= DIM= GREEN= RED=
 hostname(){ echo 1.2.3.4; }
-sudo(){ echo "SUDO $*" >> $T/sudo.log; case "$1" in grep) command grep "${@:2}"; return;; rm) command rm "${@:2}";; install) eval "$INSTALL_HOOK"; cp "${@: -2:1}" "$T/installed.sh"; chmod "$7" "$T/installed.sh";; esac; return 0; }
-_cron_get(){ echo ""; }; _cron_drop(){ :; }; _cron_set(){ echo "CRONSET $2" >> $T/sudo.log; return 0; }
+sudo(){ case "$1" in -v) return 0;; env) echo "SUDO-DRYRUN $*" >> $T/sudo-dry.log; shift; command env "$@"; return;; esac; echo "SUDO $*" >> $T/sudo.log; case "$1" in grep) command grep "${@:2}"; return;; rm) command rm "${@:2}";; install) eval "$INSTALL_HOOK"; cp "${@: -2:1}" "$T/installed.sh"; chmod "$7" "$T/installed.sh";; esac; return 0; }
+_cron_get(){ echo ""; }; _cron_set(){ echo "CRONSET $2" >> $T/sudo.log; return 0; }
 X
+extract_fn _cron_drop "$SRC" >> "$T/step.sh"   # the real helper (honours $2), not a copy
 # Run step_disk_monitor from the sandbox copy; $1 = sudo behaviour hook (optional
 # shell snippet run inside the install stub, e.g. to simulate Ctrl-C), $2 = sed
 # expression applied to the copy (used to inject a script bug), $3 = e for set -e.
@@ -91,12 +98,14 @@ check 1b2 "refused with no disk-check installed -> says nothing installed" '[[ "
 check 1b3 "refused run leaves no temp file and no leaked RETURN/INT/TERM trap" '[ "$(leaked)" = 0 ] && [[ "$OUT" == *"TRAPS=[]"* ]]'
 touch "$T/bin-dc.sh"
 OUT=$(run_step); RC=$?
-check 1b4 "refused with a disk-check already installed -> still installed, unchanged, may be outdated, re-run 14 -> 7" '[[ "$OUT" == *"still installed and unchanged"* && "$OUT" == *"outdated"* && "$OUT" == *"14 -> 7"* && "$OUT" != *"nothing installed"* ]]'
+check 1b4 "refused with a disk-check already installed -> still installed, unchanged, may be outdated, re-run 16 -> 6" '[[ "$OUT" == *"still installed and unchanged"* && "$OUT" == *"outdated"* && "$OUT" == *"16 -> 6"* && "$OUT" != *"nothing installed"* ]]'
 rm -f "$T/bin-dc.sh"
 # 1b5 a bug in the generated script (bash exits 2 on a syntax error) is a script
 # error, not a "blind config"; refuses and installs nothing
 OUT=$(run_step "" 's/^THRESHOLD=85$/THRESHOLD=85 )(/'); RC=$?
 check 1b5 "syntax error in generated script (bash rc 2) -> 'Monitor script error', not 'blind', nothing installed" '[[ "$OUT" == *"Monitor script error (dry-run exit 2)"* && "$OUT" != *"would be blind"* && ! -e $T/sudo.log && "$(leaked)" = 0 ]]'
+# 1b6 the dry-run runs with the privileges of the real run (root), so a root-only path is not "missing"
+check 1b6 "install dry-run goes through sudo (same privileges as the real run), not as the invoking user" 'grep -q "^SUDO-DRYRUN env DISKCHECK_DRYRUN=1 bash " $T/sudo-dry.log'
 # 1c same with .env present and a good location -> installs 0700, scheduled
 mkdir -p "$T/copy/data"; printf 'FILES_LOCATION=%s\n' "$T/copy/data" > "$T/copy/.env"; echo "$T/copy/data" > "$T/fm"; printf '/ 40\n%s 50\n' "$T/copy/data" > "$DF_MAP"
 OUT=$(run_step); RC=$?
@@ -115,7 +124,7 @@ check 1g "sudo install fails under set -e (the --run path) -> reported, temp fil
 
 # 1h-1q existing Push URL is reused; removal only ever explicit (setup.sh:
 # _disk_check_url_from_script/_from_kuma/_remove). Good .env is still in place.
-STEP_PRE='_cron_get(){ cat "$T/cron"; }; _cron_drop(){ grep -v -- "$3" <<<"$1" || true; }; _cron_set(){ printf "%s" "$2" > "$T/cron"; }'
+STEP_PRE='_cron_get(){ cat "$T/cron"; }; _cron_set(){ printf "%s" "$2" > "$T/cron"; }'
 newstep() { # stdin-lines script-url(optional) kuma-rows(optional, "" = docker down)
   rm -f "$T/bin-dc.sh"; printf '0 1 * * * other\n*/5 * * * * /usr/local/bin/disk-check.sh\n' > "$T/cron"
   [ -n "$2" ] && _disk_check_script "$2" /x > "$T/bin-dc.sh"
@@ -131,9 +140,9 @@ rm -f "$LASTF"; printf '%s ok\n' "$now" > "$LASTF"; newstep "" "$SCRIPTURL"
 check 1r "found + cron line + fresh ok .last -> Current block: masked URL, cron line, last run ok, no stale" '[[ "$OUT" == *"Current"* && "$OUT" == *"http://example.invalid/api/push/…9999"* && "$OUT" == *"*/5 * * * * "*"disk-check.sh"* && "$OUT" == *"Last run:  $now ok"* && "$OUT" != *"(stale)"* && "$OUT" != *"not scheduled"* ]]'
 CUROUT=$OUT
 STEP_PRE_SAVE=$STEP_PRE
-STEP_PRE='_cron_get(){ printf "0 1 * * * other\n"; }; _cron_drop(){ :; }; _cron_set(){ :; }'; newstep "" "$SCRIPTURL"
+STEP_PRE='_cron_get(){ printf "0 1 * * * other\n"; }; _cron_set(){ :; }'; newstep "" "$SCRIPTURL"
 check 1s "found + no disk-check cron line -> 'not scheduled'" '[[ "$OUT" == *"Cron:      "*"not scheduled"* ]]'
-STEP_PRE='_cron_get(){ return 1; }; _cron_drop(){ :; }; _cron_set(){ :; }'; newstep "" "$SCRIPTURL"
+STEP_PRE='_cron_get(){ return 1; }; _cron_set(){ :; }'; newstep "" "$SCRIPTURL"
 check 1s2 "crontab unreadable -> 'unknown (could not read root...)'" '[[ "$OUT" == *"unknown (could not read root"* ]]'
 STEP_PRE=$STEP_PRE_SAVE
 printf '%s ALERT / 91%%\n' "$now" > "$LASTF"; newstep "" "$SCRIPTURL"
@@ -148,11 +157,11 @@ check 1i "URL only in Kuma + Enter -> installs with http://<ip>:3001/api/push/<t
 newstep $'p\nhttp://example.invalid/api/push/NEWTOK?status=up' "$SCRIPTURL"
 check 1j "found + p + new URL -> shows the settings box once, installs the new URL" '[[ "$OUT" == *"Kuma monitor settings"* && "$OUT" != *"Set up the Kuma monitor first"* && "$(grep -c "Friendly Name" <<<"$OUT")" = 1 ]] && grep -q "PUSH_URL=http://example.invalid/api/push/NEWTOK$" $T/installed.sh'
 newstep "" "" ""; cronb=$(cat $T/cron)
-check 1k "nothing found + blank -> back, no changes: no sudo call, cron untouched" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"No changes."* && "$OUT" == *"STEP_RC=2"* ]] && [ ! -e $T/sudo.log -o "$(grep -vc "SUDO grep" $T/sudo.log 2>/dev/null)" = 0 ] && [ "$(cat $T/cron)" = "$cronb" ] && [ ! -e $T/installed.sh ]'
+check 1k "nothing found + blank -> back, no changes: no sudo call, cron untouched" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"STEP_RC=3"* ]] && [ ! -e $T/sudo.log -o "$(grep -vc "SUDO grep" $T/sudo.log 2>/dev/null)" = 0 ] && [ "$(cat $T/cron)" = "$cronb" ] && [ ! -e $T/installed.sh ]'
 newstep "q" "" ""
-check 1k2 "nothing found + q -> back, no changes" '[[ "$OUT" == *"STEP_RC=2"* && ! -e $T/installed.sh ]]'
+check 1k2 "nothing found + q -> back, no changes (rc 3)" '[[ "$OUT" == *"STEP_RC=3"* && ! -e $T/installed.sh ]]'
 newstep $'r\n' "$SCRIPTURL"; cronb=$(cat $T/cron)
-check 1l "r + blank confirm -> nothing removed" '[[ "$OUT" == *"Cancelled. Nothing removed."* ]] && [ -e $T/bin-dc.sh ] && [ "$(cat $T/cron)" = "$cronb" ]'
+check 1l "r + blank confirm -> nothing removed, rc 3" '[[ "$OUT" == *"STEP_RC=3"* ]] && [ -e $T/bin-dc.sh ] && [ "$(cat $T/cron)" = "$cronb" ]'
 newstep $'r\nyes' "$SCRIPTURL"
 check 1m "r + wrong confirm -> nothing removed" '[[ "$OUT" == *"did not match"* ]] && [ -e $T/bin-dc.sh ] && [ "$(cat $T/cron)" = "$cronb" ]'
 newstep $'r\ndisk-check' "$SCRIPTURL"
@@ -161,9 +170,9 @@ newstep $'r\ndisk-check' "" KUMATOKEN12345678; rm -f "$T/bin-dc.sh"; printf '0 1
 OUT=$(STEP_IN=$'r' run_step)
 check 1n2 "r with nothing installed -> says so, no confirm asked" '[[ "$OUT" == *"nothing to remove"* && "$OUT" != *"to confirm"* ]]'
 newstep "" "" $'AAA111\nBBB222'
-check 1o "two Kuma matches -> treated as not found (setup box + paste prompt, blank = back)" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"No changes."* && "$OUT" != *"Found the Push URL"* && ! -e $T/installed.sh ]]'
+check 1o "two Kuma matches -> treated as not found (setup box + paste prompt, blank = back)" '[[ "$OUT" == *"Set up the Kuma monitor first"* && "$OUT" == *"STEP_RC=3"* && "$OUT" != *"Found the Push URL"* && ! -e $T/installed.sh ]]'
 newstep "" "" ""
-check 1p "docker failing -> not found, step does not abort and prints no error" '[[ "$OUT" == *"STEP_RC=2"* && "$OUT" != *F:* ]]'
+check 1p "docker failing -> not found, step does not abort and prints no error" '[[ "$OUT" == *"STEP_RC=3"* && "$OUT" != *F:* ]]'
 newstep "" "$SCRIPTURL" KUMATOKEN12345678
 check 1q "full token (script and Kuma) never appears in output" '[[ "$OUT" != *SCRIPTTOKEN* && "$OUT" != *KUMATOKEN12345678* ]]'
 newstep "" "" KUMATOKEN12345678
@@ -177,7 +186,7 @@ check 1w "matching tokens -> no warning, installs it" '[[ "$OUT" != *differs* ]]
 newstep "" "$SCRIPTURL" ""
 check 1x "empty Kuma result -> comparison skipped (no warning), script URL kept" '[[ "$OUT" != *differs* ]] && grep -q "PUSH_URL=$SCRIPTURL$" $T/installed.sh'
 STEP_EOF=1 newstep "" "$SCRIPTURL" KUMATOKEN12345678; cronb=$(cat $T/cron)
-check 1y "EOF on stdin at the choice prompt -> back (rc 2), nothing installed, cron untouched" '[[ "$OUT" == *"STEP_RC=2"* ]] && [ ! -e $T/installed.sh ] && ! grep -q "install -o" $T/sudo.log 2>/dev/null && [ "$(cat $T/cron)" = "$cronb" ]'
+check 1y "EOF on stdin at the choice prompt -> back (rc 3), nothing installed, cron untouched" '[[ "$OUT" == *"STEP_RC=3"* ]] && [ ! -e $T/installed.sh ] && ! grep -q "install -o" $T/sudo.log 2>/dev/null && [ "$(cat $T/cron)" = "$cronb" ]'
 check 1z "EOF run: full token never in output" '[[ "$OUT" != *SCRIPTTOKEN* && "$OUT" != *KUMATOKEN12345678* ]]'
 # 1za-1zc _cron_get: a crontab that cannot be read is an error (rc 1), but "no
 # crontab yet" and "crontab binary not installed" both read as an empty crontab.
@@ -220,7 +229,6 @@ check 4c "one of two paths missing -> ALERT mentions missing one, other still wa
 
 # 5 absent drive, empty stub, no fstab line (udisks fallback)
 reset; mkdir -p "$T/media/x"; mkenv "FILES_LOCATION=$T/media/x"; gen "$T/env"; run
-sed -i "s#/mnt/\*|/media/\*#$T/media/*|/media/*#" $T/dc.sh; run
 check 5 "empty stub on / (no fstab) under removable prefix -> 'not mounted', down" 'grep -q "ALERT $T/media/x not mounted" $T/log/dc.last'
 # 6a absent drive, stub has files, fstab declares mount
 reset; touch "$D/leftover"; echo "UUID=abcd $T/mnt/federver ext4 nofail,x-systemd.automount 0 0" > $T/fstab; mkenv "FILES_LOCATION=$D/photos"; mkdir -p "$D/photos"; gen "$T/env"; run
@@ -229,7 +237,7 @@ check 6a "fstab declares mount, path resolves to / and stub non-empty -> 'not mo
 reset; echo "UUID=abcd $T/mnt/federver ext4 nofail 0 0" > $T/fstab; echo "$T/mnt/federver" > $T/fm; printf '/ 40\n%s 50\n' "$D" > $DF_MAP; mkenv "FILES_LOCATION=$D/photos"; gen "$T/env"; run
 check 6b "fstab mount present and mounted -> ok, up" '[ $RC = 0 ] && grep -q " ok" $T/log/dc.last && grep -q "status=up" $CURL_LOG'
 # 6c fstab: commented line ignored, swap/none ignored, space (\040) mountpoint, no fstab line + non-empty plain dir under /mnt = deliberate -> ok
-reset; touch "$D/photos/f1"; printf '#UUID=z %s ext4 0 0\nnone swap swap 0 0\n/dev/x / ext4 0 0\n' "$D" > $T/fstab; mkenv "FILES_LOCATION=$D/photos"; gen "$T/env"; sed -i "s#/mnt/\*|/media/\*#$T/mnt/*|/media/*#" $T/dc.sh; run
+reset; touch "$D/photos/f1"; printf '#UUID=z %s ext4 0 0\nnone swap swap 0 0\n/dev/x / ext4 0 0\n' "$D" > $T/fstab; mkenv "FILES_LOCATION=$D/photos"; gen "$T/env"; run
 check 6c "commented/swap/'/' fstab lines ignored; non-empty plain dir w/o real intent -> ok" '[ $RC = 0 ] && grep -q " ok" $T/log/dc.last'
 reset; mkdir -p "$T/My Music/lib"; echo "/dev/x $T/My\\040Music ext4 0 0" > $T/fstab; mkenv "FILES_LOCATION=$T/My Music/lib"; gen "$T/env"; run
 check 6d "fstab field2 with \\040 (space) matches path with space, resolves to / -> not mounted" 'grep -q "My Music/lib not mounted" $T/log/dc.last'
@@ -260,5 +268,27 @@ reset; echo "$D" > $T/fm; printf '/ 40\n%s 50\n' "$D" > $DF_MAP; mkenv "FILES_LO
 check 9d "healthy run: curl -G urlencoded status/msg, exactly one query (no '?' in URL arg)" 'grep -q -- "-G --data-urlencode status=up --data-urlencode msg=OK http://example.invalid/api/push/SECRETTOKEN$" $CURL_LOG'
 reset; echo "$D" > $T/fm; printf '/ 40\n%s 50\n' "$D" > $DF_MAP; mkenv "FILES_LOCATION=$D"; gen "$T/env"; DISKCHECK_DRYRUN=1 bash $T/dc.sh > $T/dry.out; RC=$?; OUT=$(cat $T/dry.out)
 check 2c "dry-run: prints Watching/Config, rc 0, no curl, no log/state files" '[ $RC = 0 ] && [[ "$OUT" == "Watching: / (40%), $D (50%)"* ]] && [ ! -e $CURL_LOG ] && [ -z "$(ls $T/log)" ]'
-echo "TOTAL pass=$PASS fail=$FAILN"
-[ "$FAILN" -eq 0 ]
+
+# 10 drive-mount (cleanup step 3): the check requires a real /dev SOURCE, like _drive_verdict
+reset; echo "$D /dev/sdb1" > $T/fm; printf '/ 40\n%s 50\n' "$D" > $DF_MAP; mkenv "FILES_LOCATION=$D"; gen "$T/env"; run
+check 10a "location on a real /dev mount -> ok" '[ $RC = 0 ] && grep -q " ok" $T/log/dc.last'
+reset; echo "$D systemd-1" > $T/fm; printf '/ 40\n%s 50\n' "$D" > $DF_MAP; mkenv "FILES_LOCATION=$D"; gen "$T/env"; run
+check 10b "autofs stub (target is the mount, SOURCE systemd-1) -> 'not mounted', down (SOURCE is required now, like _drive_verdict)" '[ $RC = 1 ] && grep -q "ALERT $D not mounted" $T/log/dc.last && grep -q "status=down" $CURL_LOG'
+
+# 11 agreement with _drive_verdict: the same four fixtures, the same answer
+mkdir -p "$T/nosleep"; printf '#!/bin/bash\nexit 0\n' > "$T/nosleep/sleep"; chmod +x "$T/nosleep/sleep"
+vd() { PATH="$T/nosleep:$PATH" _drive_verdict "$1"; }
+# what the generated check says about one location: ok | missing | unmounted
+dc_says() { local o; o=$(DISKCHECK_DRYRUN=1 bash "$T/dc.sh" 2>&1)
+  case "$o" in *"Problem: $1 not mounted"*) echo unmounted ;; *"Problem: $1 missing"*) echo missing ;; *) echo ok ;; esac; }
+fx() { # name fm-line  (fixture dir $T/mnt/<name>; fm-line "" = no mount known to findmnt)
+  reset; P=$T/mnt/$1; rm -rf "$P"
+  case "$1" in missing) ;; bare) mkdir -p "$P" ;; *) mkdir -p "$P"; echo f > "$P/f" ;; esac
+  [ -n "$2" ] && echo "$P $2" > "$T/fm"
+  printf '/ 40\n%s 50\n' "$P" > "$DF_MAP"; mkenv "FILES_LOCATION=$P"; gen "$T/env"; }
+fx real "/dev/sdb1";  A=$(dc_says "$P"); B=$(vd "$P"); check 11a "agree on a real mount: check '$A', verdict '$B'" '[ "$A" = ok ] && [ "$B" = ok ]'
+fx bare "";           A=$(dc_says "$P"); B=$(vd "$P"); check 11b "agree on a bare folder left by an unplugged drive: check '$A', verdict '$B'" '[ "$A" = unmounted ] && [ "$B" = unmounted ]'
+fx stub "systemd-1";  A=$(dc_says "$P"); B=$(vd "$P"); check 11c "agree on an autofs stub (SOURCE not /dev/*): check '$A', verdict '$B'" '[ "$A" = unmounted ] && [ "$B" = unmounted ]'
+fx missing "";        A=$(dc_says "$P"); B=$(vd "$P"); check 11d "agree on a missing folder: check '$A', verdict '$B'" '[ "$A" = missing ] && [ "$B" = missing ]'
+check 11e "the generated script's roots are the one _DRIVE_ROOTS constant" '[ "$(. /dev/stdin <<<"$(grep -E "^DRIVE_ROOTS=" <(_DRIVE_ROOTS=$PROD_ROOTS _disk_check_script u e))"; echo "$DRIVE_ROOTS")" = "/mnt /media /run/media" ]'
+check_total

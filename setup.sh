@@ -5,10 +5,16 @@
 # symlinks — the installed `federver` is a symlink into the repo, so we must
 # find package.json next to the REAL script, not next to /usr/local/bin.
 _fv_self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-# `|| true`: a missing/unreadable package.json falls through to the literal below
-# rather than aborting (defensive — set -e is enabled later in this file).
-FEDERVER_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$(dirname "$_fv_self")/package.json" 2>/dev/null || true)"
-FEDERVER_VERSION="${FEDERVER_VERSION:-0.9.5}"
+# The one version reader: prints the "version" of package.json file $1, or
+# "unknown" when it is missing/unreadable/has none. `|| true`: a bad file must
+# not abort (set -e is enabled later in this file).
+_fv_pkg_version() {
+    local v
+    v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -1 || true)"
+    printf '%s' "${v:-unknown}"
+}
+FEDERVER_VERSION="$(_fv_pkg_version "$(dirname "$_fv_self")/package.json")"
+_FV_SELF=$_fv_self   # absolute path of this script: written into sync-job launchers
 unset _fv_self
 #
 # HOW TO USE:
@@ -73,7 +79,8 @@ warn() { echo -e "  ${YELLOW}!!${NC} $1"; }
 # read into a variable (_cron_get), build the new text, write it with ONE
 # command (_cron_set), which re-reads and verifies. $1 is "root" (sudo crontab)
 # or "user" (the laptop user's crontab).
-_cron_cmd() { if [[ "$1" == root ]]; then sudo crontab "${@:2}"; else crontab "${@:2}"; fi; }
+# ${_CRON_SUDO_FLAGS} (e.g. -n: never prompt for a password) applies to root reads/writes.
+_cron_cmd() { if [[ "$1" == root ]]; then sudo ${_CRON_SUDO_FLAGS:-} crontab "${@:2}"; else crontab "${@:2}"; fi; }
 
 # Print the current crontab. "No crontab yet" and "no crontab binary" are an
 # empty crontab (exit 0); any other failure (sudo denied, sudo missing, ...) returns 1.
@@ -171,8 +178,15 @@ fi
 # the kernel's default connect timeout — a minute-plus "hang" with no feedback.
 # ConnectTimeout fails fast instead; the keepalives drop a frozen roaming link
 # within ~1min rather than freezing the menu. `command ssh` avoids recursion.
+# The same options reach rsync's own ssh through RSYNC_RSH (rsync spawns the real
+# binary, not this function), so every rsync here - one-time copies, previews, jobs -
+# fails fast the same way. _RSYNC_FLAGS is the one flag set of every laptop rsync
+# (-s: the remote shell must not re-split a path with spaces).
+_SSH_OPTS="-o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+export RSYNC_RSH="ssh $_SSH_OPTS"
+_RSYNC_FLAGS="-avh --progress -s"
 ssh() {
-    command ssh -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"
+    command ssh -o LogLevel=ERROR $_SSH_OPTS "$@"   # ERROR: no "Connection to <ip> closed." after ssh -t; real errors stay
 }
 
 # True if a TCP connection to host:port completes within 2s. Used to pick a
@@ -197,10 +211,12 @@ _shq() { printf '%q' "$1"; }
 # Afterwards the state AND the policy are read back; any mismatch is a failure,
 # never a false "complete". Failures print one line to stderr and exit non-zero:
 #   2 docker unreachable, 3 no such container, 4 policy update failed,
-#   5 docker action failed, 6 read-back mismatch, 7 sudo refused.
+#   5 docker action failed, 6 read-back mismatch.
+# Docker runs through the docker group (_svc_docker_fn), never sudo: nothing
+# here can ask for a password, so the ssh hop needs no TTY (no `ssh -t`).
 # _svc_power_body prints the shell text; the runners below execute it locally
-# (a fresh bash, so its exits never kill the menu) or over ssh -t (sudo needs a
-# TTY). c is set from an already-quoted word, so odd names survive one parse.
+# (a fresh bash, so its exits never kill the menu) or over ssh. c is set from
+# an already-quoted word, so odd names survive one parse.
 _svc_power_body() { # action quoted-container-word
     local p v run
     case "$1" in
@@ -210,29 +226,44 @@ _svc_power_body() { # action quoted-container-word
         *) return 1 ;;
     esac
     printf '%s\n' "c=$2" \
-        "$(_svc_sudo_guard)" \
-        "sudo docker info >/dev/null 2>&1 || { echo \"docker is not reachable\" >&2; exit 2; }" \
-        "sudo docker inspect \"\$c\" >/dev/null 2>&1 || { echo \"no such container: \$c\" >&2; exit 3; }" \
-        "sudo docker update --restart=$p \"\$c\" >/dev/null || { echo \"\$c: could not set restart policy $p\" >&2; exit 4; }" \
-        "sudo docker $v \"\$c\" >/dev/null || { echo \"\$c: docker $v failed\" >&2; exit 5; }" \
-        "s=\$(sudo docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' \"\$c\" 2>/dev/null)" \
+        "$(_svc_docker_fn)" \
+        "d inspect \"\$c\" >/dev/null 2>&1 || { echo \"no such container: \$c\" >&2; exit 3; }" \
+        "d update --restart=$p \"\$c\" >/dev/null || { echo \"\$c: could not set restart policy $p\" >&2; exit 4; }" \
+        "d $v \"\$c\" >/dev/null || { echo \"\$c: docker $v failed\" >&2; exit 5; }" \
+        "s=\$(d inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' \"\$c\" 2>/dev/null)" \
         "[ \"\$s\" = \"$run $p\" ] || { echo \"\$c: expected '$run $p', found '\$s'\" >&2; exit 6; }"
 }
-# The sudo-refused guard both bodies start with (exit 7), one text for both.
-_svc_sudo_guard() { echo "sudo -v 2>/dev/null || { echo \"sudo failed (wrong password or not allowed) - nothing changed\" >&2; exit 7; }"; }
+# Shell text both bodies start with: defines `d`, docker through the docker
+# group. That is plain `docker`, or `sg docker` when the group was added in this
+# very login (the same fallback the compose paths use). Exits 2 when docker
+# cannot be reached.
+_svc_docker_fn() {
+    cat <<'EOF'
+d() { docker "$@"; }
+docker info >/dev/null 2>&1 || { id -nG 2>/dev/null | grep -qw docker && d() { sg docker -c "docker $(printf '%q ' "$@")"; }; }
+d info >/dev/null 2>&1 || { echo "docker is not reachable" >&2; exit 2; }
+EOF
+}
 # Same rule for every container on the host: start and stop = all (incl. exited
 # ones, so a stopped-on-its-own unless-stopped container gets restart=no and
 # stays down after a daemon start); restart = the running ones only. Standalone ones (adguard, syncthing) are
 # ordinary containers here, so they are covered with no special case.
 _svc_power_all_body() { # action
-    local list="docker ps -a --format '{{.Names}}'"
-    [[ "$1" == restart ]] && list="docker ps --format '{{.Names}}'"
+    local list="d ps -a --format '{{.Names}}'"
+    [[ "$1" == restart ]] && list="d ps --format '{{.Names}}'"
+    local verb past
+    case "$1" in
+        start)   verb=Starting;   past=started ;;
+        stop)    verb=Stopping;   past="stopped (autostart off)" ;;
+        restart) verb=Restarting; past=restarted ;;
+    esac
     printf '%s\n' \
-        "$(_svc_sudo_guard)" \
-        "sudo docker info >/dev/null 2>&1 || { echo \"docker is not reachable\" >&2; exit 2; }" \
-        "rc=0; for n in \$(sudo $list); do (" \
+        "$(_svc_docker_fn)" \
+        "set -- \$($list)" \
+        "echo \"$verb \$# containers on the server…\"" \
+        "rc=0; for n in \"\$@\"; do if (" \
         "$(_svc_power_body "$1" '"$n"')" \
-        ") || rc=1; done; exit \$rc"
+        "); then echo \"✓ \$n $past\"; else rc=1; fi; done; exit \$rc"
 }
 _svc_power()            { # action container   (on the server itself)
     if [[ "${DRY_RUN:-0}" == 1 ]]; then echo "    [dry-run] container $1 $2" >&2; return 0; fi
@@ -242,13 +273,16 @@ _svc_power_all()        { # action             (on the server itself)
     if [[ "${DRY_RUN:-0}" == 1 ]]; then echo "    [dry-run] all containers $1" >&2; return 0; fi
     bash -c "$(_svc_power_all_body "$1")"
 }
-_svc_power_remote()     { ssh -t "$SERVER_USER@$SERVER_IP" "$(_svc_power_body "$1" "$(_shq "$2")")"; }  # action container
-_svc_power_all_remote() { ssh -t "$SERVER_USER@$SERVER_IP" "$(_svc_power_all_body "$1")"; }              # action
+_svc_power_remote()     { ssh "$SERVER_USER@$SERVER_IP" "$(_svc_power_body "$1" "$(_shq "$2")")"; }  # action container
+# `compose up -d` creates what is missing; its raw "Container X Started" lines would double our own
+# result lines, so run it quietly and show its output only when it fails.
+_compose_up_quiet() { local out; out=$(_compose up -d 2>&1) || { echo "$out" >&2; return 1; }; }
+_svc_power_all_remote() { ssh "$SERVER_USER@$SERVER_IP" "$(_svc_power_all_body "$1")"; }              # action
 
 # Print "name|status" like `docker ps -a --format '{{.Names}}|{{.Status}}'`, but
 # a stopped container whose restart policy is "no" reads "stopped (autostart
 # off)", so a deliberate stop is visible before a reboot. Pass the docker
-# command words: _ps_autostart docker | _ps_autostart sudo docker.
+# command words: _ps_autostart docker.
 _ps_autostart() {
     local ps pol n s
     ps=$("$@" ps -a --format '{{.Names}}|{{.Status}}') || return $?
@@ -341,7 +375,7 @@ _two_sided_gate() {
     echo -e "  ${BOLD}2)${NC} ${RED}Uninstall the remaining side${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -rp "  Choose: " reply || reply=0
+    _menu_choice reply "  Choose: " '[12]' || return 2
     case "$reply" in
         1)
             # `|| return $?`: under set -e a bare failing call would abort the script.
@@ -358,26 +392,50 @@ _two_sided_gate() {
             else "$uninst" server || return $?; fi
             return 0
             ;;
-        *) return 2 ;;
     esac
 }
 
-# Run a step with clear screen and success/fail banner.
-# Convention: a step that returns 2 means "user picked Back before doing
-# anything" — skip the banner and the Press-Enter prompt so it feels like
-# a clean return to the main menu instead of "DONE" for a no-op.
+# One way to read a menu choice. Sets $1 to the pick and returns 0. Enter, 0 or
+# a closed stdin = Back: returns 2, $1 untouched. A typo prints "Invalid choice."
+# and re-asks the same prompt. $2 = prompt, $3 = extended regex of the valid picks
+# (0 and Enter are always Back, so leave them out). Not for prompts that state a
+# default ("Enter keeps...", "default: 1"): those keep their own read.
+#   _menu_choice c "  Choice [0-6]: " '[1-6]' || return 2
+_menu_choice() {  # var prompt valid-regex
+    local _mc_in
+    while :; do
+        read -rp "$2" _mc_in || { echo "" >&2; return 2; }
+        [[ -z "$_mc_in" || "$_mc_in" == 0 ]] && return 2
+        if [[ "$_mc_in" =~ ^($3)$ ]]; then printf -v "$1" '%s' "$_mc_in"; return 0; fi
+        fail "Invalid choice." >&2
+    done
+}
+
+# Run a step: federver header (clears the screen), step name, then the outcome.
+# What a step returns (also across `_on_server` / `setup.sh --run`, whose exit
+# code is the step's):
+#   0  it ran                 -> "✓ DONE" banner + Press Enter
+#   1  it failed              -> "✗ FAILED" banner + Press Enter
+#   2  backed out at a menu (0 / Enter) before doing anything
+#                             -> no banner, no pause: straight back to the main menu
+#   3  backed out partway (q = back at a later prompt, n at a confirm, Enter keeps)
+#                             -> dim "– Nothing changed" + Press Enter, no DONE
 run_step() {
     local step_name="$1"
     local step_func="$2"
-    clear
-    echo -e "${BOLD}${BLUE}=== $step_name ===${NC}"
+    _show_menu_header
+    echo ""
+    echo -e "  ${BOLD}${BLUE}=== $step_name ===${NC}"
     echo ""
     local rc=0
     $step_func || rc=$?
     if (( rc == 2 )); then
         return
     fi
-    if (( rc == 0 )); then
+    if (( rc == 3 )); then
+        echo ""
+        echo -e "  ${DIM}– Nothing changed${NC}"
+    elif (( rc == 0 )); then
         echo ""
         echo -e "  ${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "  ${GREEN}✓ $step_name — DONE${NC}"
@@ -455,17 +513,26 @@ _on_laptop() {
 # otherwise switch to the Tailscale fallback so being away from home fails over
 # instead of hanging. No-op on the server itself, and a no-op (beyond the ssh
 # wrapper's fast-fail) when no fallback is configured.
+_pick_server_endpoint() {   # prints the address to use; rc 1 = neither answered (prints SERVER_IP)
+    local ep=$SERVER_IP rc=0
+    if ! _is_server && [[ -n "$SERVER_HOST_TS" && "$SERVER_HOST_TS" != "$SERVER_IP" ]] && ! _tcp_open "$SERVER_IP" 22; then
+        if _tcp_open "$SERVER_HOST_TS" 22; then ep=$SERVER_HOST_TS; else rc=1; fi
+    fi
+    printf '%s' "$ep"
+    return $rc
+}
 _resolve_server_endpoint() {
     _is_server && return 0
-    [[ -z "$SERVER_HOST_TS" || "$SERVER_HOST_TS" == "$SERVER_IP" ]] && return 0
-    _tcp_open "$SERVER_IP" 22 && return 0
-    if _tcp_open "$SERVER_HOST_TS" 22; then
-        info "LAN address ($SERVER_IP) unreachable — using Tailscale ($SERVER_HOST_TS)."
-        SERVER_IP="$SERVER_HOST_TS"
-        return 0
+    local ep rc=0
+    ep=$(_pick_server_endpoint) || rc=$?
+    if (( rc != 0 )); then
+        warn "Neither $SERVER_IP nor $SERVER_HOST_TS answered on port 22."
+        warn "If you're away from home, make sure Tailscale is up on this machine."
+    elif [[ "$ep" != "$SERVER_IP" ]]; then
+        info "LAN address ($SERVER_IP) unreachable — using Tailscale ($ep)."
+        SERVER_IP=$ep
     fi
-    warn "Neither $SERVER_IP nor $SERVER_HOST_TS answered on port 22."
-    warn "If you're away from home, make sure Tailscale is up on this machine."
+    return 0
 }
 
 step_emergency() {
@@ -478,7 +545,7 @@ step_emergency() {
     echo ""
     read -p "  Continue? [Y/n] " -n 1 -r
     echo ""
-    [[ "$REPLY" =~ ^[Nn]$ ]] && { info "Cancelled."; return 0; }
+    [[ "$REPLY" =~ ^[Nn]$ ]] && { return 3; }
 
     # Step 1: Ensure systemd-resolved stub is available as fallback DNS
     # (AdGuard disables it; if AdGuard is down, nothing resolves)
@@ -492,7 +559,7 @@ step_emergency() {
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     cd "$SCRIPT_DIR"
     info "Starting compose stack..."
-    sg docker -c "docker compose up -d" 2>&1 | grep -v "^$" || true
+    _compose up -d 2>&1 | grep -v "^$" || true
     info "Starting standalone containers..."
     # Per-container rule (autostart follows the action). A standalone one that
     # was never installed is skipped quietly; a real failure is reported.
@@ -572,21 +639,19 @@ _show_laptop_menu() {
     echo ""
     echo -e "  ${DIM}-- Extras (optional, run anytime) --${NC}"
     echo -e "  ${BOLD}8)${NC}  Manage Tailscale                    ${DIM}← install, status, up/down${NC}"
-    echo -e "  ${BOLD}9)${NC}  Manage WireGuard                    ${DIM}← install, peers, QR, remove${NC}"
-    echo -e "  ${BOLD}10)${NC} Manage AdGuard                      ${DIM}← install DNS ad blocker, uses Tailscale${NC}"
-    echo -e "  ${BOLD}11)${NC} Manage storage                      ${DIM}← USB drives, media/data paths${NC}"
-    echo -e "  ${BOLD}12)${NC} Manage Syncthing                    ${DIM}← real-time bidirectional file sync${NC}"
-    echo -e "  ${BOLD}13)${NC} Manage remote desktop               ${DIM}← install, access XFCE via RDP${NC}"
-    echo -e "  ${BOLD}16)${NC} Connect phone (Files app)           ${DIM}← iPhone/Android open server folders over Tailscale${NC}"
-    echo ""
-    echo -e "  ${DIM}-- Immich photo management --${NC}"
-    echo -e "  ${BOLD}i)${NC}  Immich (privcloud)                  ${DIM}← start/stop/status/update/backup${NC}"
+    echo -e "  ${BOLD}9)${NC}  Manage Immich                       ${DIM}← status, update, upload, backup${NC}"
+    echo -e "  ${BOLD}10)${NC} Manage WireGuard                    ${DIM}← install, peers, QR, remove${NC}"
+    echo -e "  ${BOLD}11)${NC} Manage AdGuard                      ${DIM}← install DNS ad blocker, uses Tailscale${NC}"
+    echo -e "  ${BOLD}12)${NC} Manage storage                      ${DIM}← USB drives, media/data paths${NC}"
+    echo -e "  ${BOLD}13)${NC} Manage Syncthing                    ${DIM}← real-time bidirectional file sync${NC}"
+    echo -e "  ${BOLD}14)${NC} Manage remote desktop               ${DIM}← install, access XFCE via RDP${NC}"
+    echo -e "  ${BOLD}15)${NC} Connect phone (Files app)           ${DIM}← iPhone/Android open server folders over Tailscale${NC}"
     echo ""
     echo -e "  ${DIM}-- Tools --${NC}"
-    echo -e "  ${BOLD}14)${NC} Manage sync and backups             ${DIM}← sync jobs, Immich backup, disk monitor${NC}"
-    echo -e "  ${BOLD}15)${NC} Save to pass                        ${DIM}← from laptop, backup everything to pass${NC}"
+    echo -e "  ${BOLD}16)${NC} Manage sync and backups             ${DIM}← sync jobs, Immich backup, disk monitor${NC}"
+    echo -e "  ${BOLD}17)${NC} Save to pass                        ${DIM}← from laptop, backup everything to pass${NC}"
     echo ""
-    echo -e "  ${BOLD}s)${NC}  Status     ${BOLD}i)${NC}  Immich     ${BOLD}p)${NC}  Power     ${BOLD}r)${NC}  Reset password     ${BOLD}a)${NC}  Run all (3-7)     ${BOLD}0)${NC}  Exit"
+    echo -e "  ${BOLD}s)${NC}  Status     ${BOLD}p)${NC}  Power     ${BOLD}r)${NC}  Reset password     ${BOLD}a)${NC}  Run all (3-7)     ${BOLD}0)${NC}  Exit"
     echo ""
 }
 
@@ -633,19 +698,15 @@ EOF
     sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target > /dev/null 2>&1
     ok "Screen lock and sleep disabled"
 
-    # Create global commands: 'setup' and 'privcloud'
+    # Create the global command: 'federver'
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     sudo tee /usr/local/bin/federver > /dev/null << WRAPPER
 #!/bin/bash
 exec $SCRIPT_DIR/setup.sh "\$@"
 WRAPPER
     sudo chmod +x /usr/local/bin/federver
-    sudo tee /usr/local/bin/privcloud > /dev/null << WRAPPER
-#!/bin/bash
-exec $SCRIPT_DIR/privcloud "\$@"
-WRAPPER
-    sudo chmod +x /usr/local/bin/privcloud
-    ok "Commands available: 'federver' and 'privcloud' (from anywhere)"
+    _remove_stale_privcloud_cmd
+    ok "Command available: 'federver' (from anywhere)"
 
     IP=$(hostname -I | awk '{print $1}')
     echo ""
@@ -657,7 +718,7 @@ WRAPPER
     echo ""
     echo -e "  Then run: ${BOLD}federver${NC} (from anywhere)"
     echo -e "  Run step 2 from laptop (not SSH) to set up key auth."
-    echo -e "  Then SSH in and continue with steps 3-11."
+    echo -e "  Then SSH in and continue with Run all (3-7)."
     echo -e "  ${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 }
 
@@ -737,7 +798,7 @@ step_docker() {
     warn "IMPORTANT: Log out and SSH back in before continuing!"
     echo -e "     ${BOLD}exit${NC}"
     echo -e "     ${BOLD}ssh $USER@$(hostname -I | awk '{print $1}')${NC}"
-    echo -e "     ${BOLD}cd federver && ./setup.sh${NC}   (then pick step 6)"
+    echo -e "     ${BOLD}cd privcloud && ./setup.sh${NC}   (then pick step 6)"
 }
 
 _fw_defaults() {
@@ -794,13 +855,12 @@ step_firewall() {
     echo -e "  ${BOLD}4)${NC} Apply defaults                ${DIM}(SSH + service ports + trust Tailscale)${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " fw_choice
+    local fw_choice; _menu_choice fw_choice "  Choose: " '[1-4]' || return 2
     case $fw_choice in
         1) _fw_status ;;
         2) _fw_add ;;
         3) _fw_remove ;;
         4) _fw_defaults ;;
-        0|*) return ;;
     esac
 }
 
@@ -937,10 +997,10 @@ _ts_uninstall() {
     echo ""
     echo -e "  ${BOLD}Kept:${NC}"
     echo -e "    ${GREEN}•${NC} Tailscale on your laptop untouched"
-    echo -e "    ${GREEN}•${NC} Core privcloud services untouched"
+    echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete tailscale || return 0
+    _confirm_delete tailscale || return 3
 
     _ts_remove_local || return 1
     ok "Tailscale removed."
@@ -1052,24 +1112,108 @@ _ts_stop_both() {
     warn "Disconnect Tailscale on both laptop and server?"
     warn "Remote access via Tailscale will stop working."
     read -p "  [y/N] " -n 1 -r; echo ""
-    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
     info "Disconnecting..."
-    sudo tailscale down 2>/dev/null && ok "Laptop: disconnected." || warn "Laptop: not connected."
-    ssh -t "$SERVER_USER@$SERVER_IP" "sudo tailscale down 2>/dev/null" \
-        && ok "Server: disconnected." || warn "Server: not connected."
+    local rec
+    rec=$(_ts_state)
+    _ts_skip stop Laptop "$rec" || { sudo tailscale down 2>/dev/null && ok "Laptop: disconnected." || warn "Laptop: not connected."; }
+    rec=$(_ts_server_state)
+    _ts_skip stop Server "$rec" || { ssh -t "$SERVER_USER@$SERVER_IP" "sudo tailscale down 2>/dev/null" \
+        && ok "Server: disconnected." || warn "Server: not connected."; }
 }
 
 _ts_start_both() {
     info "Connecting Tailscale on both laptop and server..."
-    sudo tailscale up 2>/dev/null && ok "Laptop: connected." || warn "Laptop: failed."
-    ssh -t "$SERVER_USER@$SERVER_IP" "sudo tailscale up" || warn "Server: failed."
+    local rec
+    rec=$(_ts_state)
+    _ts_skip start Laptop "$rec" || { sudo tailscale up 2>/dev/null && ok "Laptop: connected." || warn "Laptop: failed."; }
+    rec=$(_ts_server_state)
+    _ts_skip start Server "$rec" || { ssh -t "$SERVER_USER@$SERVER_IP" "sudo tailscale up" || warn "Server: failed."; }
 }
 
+# tailscaled's last (re)start, monotonic microseconds: changes on every restart, so
+# "before != after" proves the restart happened. Shipped to the server with declare -f.
+_ts_started_at() { systemctl show -p ActiveEnterTimestampMonotonic --value tailscaled 2>/dev/null || true; }
+_ts_server_stamp() { _server_probe "$(declare -f _ts_started_at); _ts_started_at"; }
+
+# Poll up to 30s until tailscaled's start stamp differs from $2 AND the state reads
+# Running. Fails saying which part did not happen: not restarted / not connected.
+# Args: side(Server|Laptop) stamp-before stamp-fn state-fn.
+_ts_prove_restart() {
+    local side=$1 before=$2 now rec="" i restarted=0
+    info "Waiting for Tailscale on the ${side,,} (up to 30s)..."
+    for ((i = 0; i < 30; i++)); do
+        now=$("$3")
+        if [[ -n "$now" && "$now" != unreachable && "$now" != "$before" ]]; then
+            restarted=1
+            rec=$("$4")
+            _ts_running "$rec" && { ok "$side: restarted, connected"; return 0; }
+        elif [[ "$now" == unreachable && "$side" == Server ]]; then
+            # the link rode on the tailnet that is restarting: pick the address again
+            { _ts_connected_via_ts && _resolve_server_endpoint >/dev/null 2>&1; } || true
+        fi
+        sleep 1
+    done
+    if (( restarted )); then
+        fail "$side: tailscaled restarted but did not reconnect (state: ${rec%% *}) - check: tailscale status"
+    else
+        fail "$side: Tailscale was NOT restarted (tailscaled start time unchanged)"
+    fi
+    return 1
+}
+
+# Server first, then the laptop: restarting the laptop's tailscaled drops the very
+# path to a server reached over Tailscale. The server restart is scheduled (systemd-run,
+# 2s) so the ssh command returns before its own link drops; the proof polls afterwards.
 _ts_restart_both() {
-    info "Restarting Tailscale on both laptop and server..."
-    sudo systemctl restart tailscaled 2>/dev/null && ok "Laptop: restarted." || warn "Laptop: failed."
-    ssh -t "$SERVER_USER@$SERVER_IP" "sudo systemctl restart tailscaled 2>/dev/null" \
-        && ok "Server: restarted." || warn "Server: failed."
+    local rec before rc=0
+    rec=$(_ts_server_state)
+    _ts_skip restart Server "$rec" || {
+        before=$(_ts_server_stamp)
+        info "Restarting Tailscale on the server…"
+        if ssh -t "$SERVER_USER@$SERVER_IP" "sudo systemd-run --quiet --on-active=2 systemctl restart tailscaled"; then
+            _ts_prove_restart Server "$before" _ts_server_stamp _ts_server_state || rc=1
+        else
+            fail "Server: could not schedule the restart"; rc=1
+        fi
+    }
+    rec=$(_ts_state)
+    _ts_skip restart Laptop "$rec" || {
+        before=$(_ts_started_at)
+        info "Restarting Tailscale on the laptop…"
+        if sudo systemctl restart tailscaled; then
+            _ts_prove_restart Laptop "$before" _ts_started_at _ts_state || rc=1
+        else
+            fail "Laptop: could not restart tailscaled"; rc=1
+        fi
+    }
+    return $rc
+}
+
+# The server's _ts_state record, or "Unreachable - - -" when the ssh itself fails.
+_ts_server_state() {
+    local rec
+    rec=$(_server_probe "$(declare -f _ts_ipv4 _ts_state); _ts_state")
+    [[ "$rec" == unreachable ]] && rec="Unreachable - - -"
+    echo "$rec"
+}
+
+# Says why and returns 0 when one side has nothing to do for this action, so the
+# caller skips it with no sudo prompt and no false failure: not installed (any
+# action), already connected (start), already down (stop). An unreachable server
+# is skipped with a warning. Anything else returns 1 and the caller acts.
+_ts_skip() { # action side state-record
+    local st=${3%% *}
+    case "$st" in
+        NotInstalled) info "Tailscale ($2): not installed - skipped"; return 0 ;;
+        Unreachable)  warn "Tailscale ($2): cannot reach it - skipped"; return 0 ;;
+    esac
+    case "$1:$st" in
+        start:Running) info "Tailscale ($2): already connected - skipped"; return 0 ;;
+        stop:Running|restart:*) return 1 ;;
+        stop:*)        info "Tailscale ($2): already down - skipped"; return 0 ;;
+    esac
+    return 1
 }
 
 # True when this laptop reaches the server over Tailscale: the resolver swapped
@@ -1111,11 +1255,11 @@ _ts_uninstall_both() {
     echo ""
     echo -e "  ${BOLD}Kept:${NC}"
     echo -e "    ${GREEN}•${NC} Tailscale on phones untouched (remove via their app settings)"
-    echo -e "    ${GREEN}•${NC} Core privcloud services untouched"
+    echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
     (( via_ts )) && warn "You're connected to the server over Tailscale - removing it here will drop that connection."
-    _confirm_delete tailscale || return 0
+    _confirm_delete tailscale || return 3
 
     # Server first: a laptop that reaches the server over Tailscale would cut
     # its own route by logging out before the server half ran.
@@ -1188,7 +1332,7 @@ step_tailscale() {
     echo -e "  ${BOLD}6)${NC} ${RED}Uninstall both${NC}           ${DIM}<- remove from laptop + server${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " ts_choice
+    local ts_choice; _menu_choice ts_choice "  Choose: " '[1-6]' || return 2
     case $ts_choice in
         1) step_tailscale ;;
         2) _ts_start_both ;;
@@ -1196,7 +1340,6 @@ step_tailscale() {
         4) _ts_restart_both ;;
         5) _on_server _ts_install ;;
         6) _ts_uninstall_both ;;
-        0|*) return ;;
     esac
 }
 
@@ -1215,14 +1358,13 @@ _ts_server_step() {
     echo -e "  ${BOLD}5)${NC} ${RED}Uninstall${NC}            ${DIM}<- remove tailscaled + package${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " ts_choice
+    local ts_choice; _menu_choice ts_choice "  Choose: " '[1-5]' || return 2
     case $ts_choice in
         1) _ts_status ;;
         2) _ts_up ;;
         3) _ts_down ;;
         4) _ts_install ;;
         5) _ts_uninstall ;;
-        0|*) return ;;
     esac
 }
 
@@ -1237,7 +1379,7 @@ step_storage() {
     echo -e "  ${BOLD}6)${NC} Change Immich location     ${DIM}<- Immich photos + database${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " storage_choice
+    local storage_choice; _menu_choice storage_choice "  Choose: " '[1-6]' || return 2
 
     case $storage_choice in
         1) _storage_status ;;
@@ -1246,7 +1388,6 @@ step_storage() {
         4) _storage_change_music ;;
         5) _storage_change_files ;;
         6) _storage_change_immich ;;
-        0|*) return ;;
     esac
 }
 
@@ -1284,33 +1425,27 @@ _storage_mount_source() {
 # stub at the mount point that passes `mountpoint -q` even when the actual disk
 # never mounted (wrong/duplicate fstab UUID, hot-unplug). Docker then fails with
 # "no such device" and silently creates empty dirs on the system disk that look
-# like data loss. Only /mnt/* paths are guarded — internal /home paths never
-# need a separate mount. Returns 0 if safe to start, 1 (with guidance) if not.
+# like data loss. Only paths under _DRIVE_ROOTS (/mnt, /media, /run/media) are
+# guarded - internal /home paths never need a separate mount. The nearest EXISTING
+# ancestor of the path goes to _dest_drive_verdict (so /mnt/data/media and
+# /media/<user>/<drive>/music both work): ok or empty (a fresh drive) passes; anything
+# else, and "no findmnt to ask", refuses. Used before a service starts and before a
+# storage path change creates a folder. Returns 0 if safe, 1 (with guidance) if not.
 _require_data_mount() {
-    local path="$1"
-    [[ "$path" == /mnt/* ]] || return 0
-    # Mount point is the first two components, e.g. /mnt/data.
-    local mp; mp="/$(echo "${path#/}" | cut -d/ -f1-2)"
-    # Poke the path so an idle (healthy) automount triggers — autofs access is
-    # synchronous, so this blocks until the mount settles or the device-timeout
-    # fails. Retry a few times to ride out a slow spin-up before giving up, so
-    # we don't false-positive and block a start on a disk that is actually fine.
-    local src="" i
-    for i in 1 2 3; do
-        ls "$mp" >/dev/null 2>&1 || true
-        src=$(findmnt -frno SOURCE "$mp" 2>/dev/null)
-        [[ "$src" == /dev/* ]] && break
-        [[ "$i" == 3 ]] || sleep 1
-    done
-    if [[ "$src" != /dev/* ]]; then
-        fail "Data drive is not mounted at $mp (source: ${src:-none})."
-        info "Services bind-mount your photos/music/files from here. Starting now"
-        info "would fail with 'no such device' and create empty folders on the"
-        info "system disk that look like data loss."
-        info "Fix it: ${BOLD}federver → 11 → 2${NC} (Mount USB drive), then retry."
-        return 1
+    local path="$1" mp v
+    v=$(_dest_drive_verdict "$path")
+    [[ "$v" == ok ]] && return 0
+    mp=$(_drive_mount_point "$path")
+    if [[ "$v" == unknown ]]; then
+        fail "Cannot check whether the data drive is mounted at $mp (findmnt is missing) - refusing."
+    else
+        fail "Data drive is not mounted at $mp (check: $v)."
     fi
-    return 0
+    info "Services bind-mount your photos/music/files from here. Using it now"
+    info "would fail with 'no such device' and create empty folders on the"
+    info "system disk that look like data loss."
+    info "Fix it: ${BOLD}federver → 12 → 2${NC} (Mount USB drive), then retry."
+    return 1
 }
 
 _storage_status() {
@@ -1381,22 +1516,26 @@ _storage_status() {
     echo -e "  ${BOLD}Disk usage${NC}"
     df -h 2>/dev/null | awk 'NR==1 || ($1 ~ /^\/dev\// && $1 !~ /loop/ && !seen[$1]++){mp=$6; for(i=7;i<=NF;i++) mp=mp" "$i; printf "    %-22s %6s %6s %6s %5s  %s\n",$1,$2,$3,$4,$5,mp}'
 
-    # Flag any /mnt/* data path whose drive isn't actually mounted — an autofs
-    # stub or unmounted point that would make services die with "no such device"
-    # while everything above still looks fine.
+    # Flag any data path under a drive root (/mnt, /media, /run/media) whose drive
+    # isn't actually mounted — an autofs stub or unmounted point that would make
+    # services die with "no such device" while everything above still looks fine.
     local p mp seen_mp=""
     for p in "$data_path" "$media_path" "$immich_path"; do
-        [[ "$p" == /mnt/* ]] || continue
-        mp="/$(echo "${p#/}" | cut -d/ -f1-2)"
+        [[ -n "$p" ]] || continue
+        local v; v=$(_dest_drive_verdict "$p")
+        [[ "$v" == ok ]] && continue
+        mp=$(_drive_mount_point "$p")
         case " $seen_mp " in *" $mp "*) continue ;; esac
         seen_mp+=" $mp"
-        ls "$mp" >/dev/null 2>&1 || true
-        local sc; sc=$(findmnt -frno SOURCE "$mp" 2>/dev/null)
-        if [[ "$sc" != /dev/* ]]; then
-            echo ""
-            warn "$mp is NOT mounted (real disk absent; source: ${sc:-none})."
-            info "Services using it will fail to start. Mount: ${BOLD}federver → 11 → 2${NC}."
-        fi
+        case "$v" in
+            unknown)
+                echo ""
+                warn "Cannot check whether $mp is mounted (findmnt is missing)." ;;
+            *)
+                echo ""
+                warn "$mp is NOT mounted (real disk absent; check: $v)."
+                info "Services using it will fail to start. Mount: ${BOLD}federver → 12 → 2${NC}." ;;
+        esac
     done
 
     _storage_check_fstab_options
@@ -1466,13 +1605,12 @@ _storage_mount() {
     done <<< "$usb_parts"
 
     echo ""
-    read -p "  Which partition? " part_choice
-    local partition="${part_arr[$part_choice]}"
-
-    if [[ -z "$partition" ]]; then
-        fail "Invalid choice."
-        return 1
-    fi
+    local part_choice partition=""
+    while [[ -z "$partition" ]]; do
+        _menu_choice part_choice "  Which partition? " '[0-9]+' || return 2
+        partition="${part_arr[$part_choice]:-}"
+        [[ -n "$partition" ]] || fail "Invalid choice."
+    done
 
     # Ask mount point
     read -p "  Mount point [/mnt/data]: " mount_point
@@ -1612,21 +1750,20 @@ _storage_unmount() {
     done <<< "$entries"
 
     echo ""
-    read -p "  Which drive to unmount? " umount_choice
-    local mpoint="${mp_arr[$umount_choice]}"
+    local umount_choice mpoint=""
+    while [[ -z "$mpoint" ]]; do
+        _menu_choice umount_choice "  Which drive to unmount? " '[0-9]+' || return 2
+        mpoint="${mp_arr[$umount_choice]:-}"
+        [[ -n "$mpoint" ]] || fail "Invalid choice."
+    done
     local devname="${name_arr[$umount_choice]}"
-
-    if [[ -z "$mpoint" ]]; then
-        fail "Invalid choice."
-        return 1
-    fi
 
     warn "This will unmount /dev/$devname from $mpoint."
     warn "Navidrome/FileBrowser read from the data drive — stop them first"
     warn "(federver → 7 → 3) or the unmount will fail with 'target is busy'."
     read -p "  Continue? [y/N] " -n 1 -r
     echo ""
-    [[ ! $REPLY =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! $REPLY =~ ^[Yy]$ ]] && { return 3; }
 
     # Drop the automount unit first so it can't silently remount on next access.
     sudo systemctl stop "$(systemd-escape -p --suffix=automount "$mpoint")" 2>/dev/null || true
@@ -1666,13 +1803,41 @@ _storage_unmount() {
     info "Safe to unplug the drive."
 }
 
-# Helper to update .env and redeploy affected containers
-_set_env() {
-    local key="$1" val="$2" file="$3"
-    if grep -q "^${key}=" "$file"; then
-        sed -i "s|^${key}=.*|${key}=${val}|" "$file"
+# The value as it must be written so _env_get reads it back unchanged: as is, unless
+# it holds " #" (would read as a comment), starts or ends with a space, or starts with
+# a quote; then it is wrapped in single quotes (double quotes if it holds a '). Fails
+# (rc 1) for a newline, or a value that holds both kinds of quote.
+_env_quote() {
+    local v="$1"
+    [[ "$v" != *$'\n'* ]] || return 1
+    if [[ "$v" == *[[:space:]]"#"* || "$v" == [\"\']* || "$v" == [[:space:]]* || "$v" == *[[:space:]] ]]; then
+        if [[ "$v" != *\'* ]]; then printf "'%s'" "$v"
+        elif [[ "$v" != *\"* ]]; then printf '"%s"' "$v"
+        else return 1; fi
     else
-        echo "${key}=${val}" >> "$file"
+        printf '%s' "$v"
+    fi
+}
+
+# The one .env writer: _set_env KEY VAL FILE. Sets KEY=VAL (quoted by _env_quote when
+# needed) on the first line _env_get would read for KEY (same match, so a "KEY = x"
+# line is replaced, not shadowed), appended when missing, every other line untouched.
+# Values go through ENVIRON, so | & \ need no escaping. The temp file is made 0600
+# and replaces FILE, so the result is always 0600 (.env holds the DB password).
+# A missing FILE is created.
+_set_env() {
+    local key="$1" val file="$3" tmp
+    val=$(_env_quote "$2") || { fail "Cannot write $key: the value has a newline or both quote kinds."; return 1; }
+    [[ -e "$file" ]] || ( umask 077; : > "$file" ) || return 1
+    tmp="$(umask 077; mktemp "$file.XXXXXX")" || return 1
+    if K="$key" V="$val" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; n = length(k) }
+         !done { line = $0; sub(/^[ \t]+/, "", line)
+                 if (substr(line, 1, n) == k && substr(line, n + 1) ~ /^[ \t]*=/) { print k "=" v; done = 1; next } }
+         { print }
+         END { if (!done) print k "=" v }' "$file" > "$tmp"; then
+        mv "$tmp" "$file"
+    else
+        rm -f "$tmp"; return 1
     fi
 }
 
@@ -1694,15 +1859,20 @@ _install_smart_playlists() {
     return 0
 }
 
-_storage_change_music() {
+# Change one data folder: _storage_change KEY LABEL APP SERVICE PURPOSE [HOOK]. Asks for
+# the new path, refuses it (before any mkdir) when it is under a drive root but that
+# drive is not mounted (_require_data_mount), offers to create it, writes KEY to .env,
+# runs HOOK (e.g. re-installing the smart playlists into the new folder) and recreates
+# the compose SERVICE so it mounts the new folder.
+_storage_change() {
+    local key="$1" label="$2" app="$3" service="$4" purpose="$5" hook="${6:-}" cur new_path
     echo ""
-    local MUSIC_LOCATION
-    MUSIC_LOCATION=$(_env_get MUSIC_LOCATION "$SCRIPT_DIR/.env")
+    cur=$(_env_get "$key" "$SCRIPT_DIR/.env")
 
-    info "Current music location: ${MUSIC_LOCATION:-not set}"
-    info "Used by: Navidrome (music streaming)"
+    info "Current $label location: ${cur:-not set}"
+    info "Used by: $app ($purpose)"
     echo ""
-    read -p "  New music path: " new_path
+    read -p "  New $label path: " new_path
 
     if [[ -z "$new_path" ]]; then
         fail "Path is required."
@@ -1710,6 +1880,8 @@ _storage_change_music() {
     fi
 
     new_path="${new_path/#\~/$HOME}"
+
+    _require_data_mount "$new_path" || return 1
 
     if [[ ! -d "$new_path" ]]; then
         read -p "  '$new_path' doesn't exist. Create it? [Y/n] " -n 1 -r
@@ -1722,59 +1894,23 @@ _storage_change_music() {
         ok "Created $new_path"
     fi
 
-    _set_env "MUSIC_LOCATION" "$new_path" "$SCRIPT_DIR/.env"
-    ok "Updated .env: MUSIC_LOCATION=$new_path"
+    _set_env "$key" "$new_path" "$SCRIPT_DIR/.env"
+    ok "Updated .env: $key=$new_path"
 
-    # Re-install smart playlists into the new folder before Navidrome restarts
-    # (they live inside the music folder, so a moved folder loses them).
-    _install_smart_playlists
+    [[ -z "$hook" ]] || "$hook"
 
     echo ""
-    info "Redeploying Navidrome..."
+    info "Redeploying $app..."
     cd "$SCRIPT_DIR"
-    sg docker -c "docker compose up -d --force-recreate navidrome" 2>&1 | grep -v "^$"
+    _compose up -d --force-recreate "$service" 2>&1 | grep -v "^$"
 
-    ok "Done. Navidrome now uses: $new_path"
+    ok "Done. $app now uses: $new_path"
 }
 
-_storage_change_files() {
-    echo ""
-    local FILES_LOCATION
-    FILES_LOCATION=$(_env_get FILES_LOCATION "$SCRIPT_DIR/.env")
-
-    info "Current files location: ${FILES_LOCATION:-not set}"
-    info "Used by: FileBrowser (upload/manage)"
-    echo ""
-    read -p "  New files path: " new_path
-
-    if [[ -z "$new_path" ]]; then
-        fail "Path is required."
-        return 1
-    fi
-
-    new_path="${new_path/#\~/$HOME}"
-
-    if [[ ! -d "$new_path" ]]; then
-        read -p "  '$new_path' doesn't exist. Create it? [Y/n] " -n 1 -r
-        echo ""
-        if [[ $REPLY =~ ^[Nn]$ ]]; then
-            return
-        fi
-        sudo mkdir -p "$new_path"
-        sudo chown "$USER:$USER" "$new_path"
-        ok "Created $new_path"
-    fi
-
-    _set_env "FILES_LOCATION" "$new_path" "$SCRIPT_DIR/.env"
-    ok "Updated .env: FILES_LOCATION=$new_path"
-
-    echo ""
-    info "Redeploying FileBrowser..."
-    cd "$SCRIPT_DIR"
-    sg docker -c "docker compose up -d --force-recreate filebrowser" 2>&1 | grep -v "^$"
-
-    ok "Done. FileBrowser now uses: $new_path"
-}
+# Re-installs the smart playlists into the new music folder before Navidrome restarts
+# (they live inside the music folder, so a moved folder loses them).
+_storage_change_music() { _storage_change MUSIC_LOCATION music Navidrome navidrome "music streaming" _install_smart_playlists; }
+_storage_change_files() { _storage_change FILES_LOCATION files FileBrowser filebrowser "upload/manage"; }
 
 _storage_change_immich() {
     echo ""
@@ -1789,7 +1925,7 @@ _storage_change_immich() {
     warn "Changing this does NOT move existing data."
     warn "Move files manually first, then update the path here."
     echo ""
-    read -p "  New Immich path (e.g. /mnt/data/immich): " new_base
+    read -p "  New Immich path (a folder on the data drive): " new_base
 
     if [[ -z "$new_base" ]]; then
         fail "Path is required."
@@ -1797,6 +1933,8 @@ _storage_change_immich() {
     fi
 
     new_base="${new_base/#\~/$HOME}"
+
+    _require_data_mount "$new_base" || return 1
 
     local new_upload="${new_base}/upload"
     local new_db="${new_base}/postgres"
@@ -1825,11 +1963,11 @@ _storage_change_immich() {
     echo ""
     info "Redeploying Immich..."
     cd "$SCRIPT_DIR"
-    sg docker -c "docker compose up -d --force-recreate immich-server database" 2>&1 | grep -v "^$"
+    _compose up -d --force-recreate immich-server database 2>&1 | grep -v "^$"
 
     ok "Done. Immich now uses: $new_base"
     echo ""
-    warn "If you moved existing data, verify with: privcloud status"
+    warn "If you moved existing data, verify with: federver → 9 → Status"
 }
 
 _services_status() {
@@ -1873,10 +2011,10 @@ _services_status() {
     local all_names
     all_names=$(echo "$CONTAINERS" | cut -d'|' -f1)
     if ! echo "$all_names" | grep -q '^adguard$'; then
-        echo -e "    ${RED}✗${NC} $(printf '%-24s' "adguard")  ${RED}not created${NC} ${DIM}(install: federver → 10)${NC}"
+        echo -e "    ${RED}✗${NC} $(printf '%-24s' "adguard")  ${RED}not created${NC} ${DIM}(install: federver → 11)${NC}"
     fi
     if ! echo "$all_names" | grep -q '^syncthing$'; then
-        echo -e "    ${RED}✗${NC} $(printf '%-24s' "syncthing")  ${RED}not created${NC} ${DIM}(install: federver → 12)${NC}"
+        echo -e "    ${RED}✗${NC} $(printf '%-24s' "syncthing")  ${RED}not created${NC} ${DIM}(install: federver → 13)${NC}"
     fi
 
     echo ""
@@ -1911,7 +2049,7 @@ _services_status() {
 
 # Show a numbered list of containers (running or all) + an "All" option,
 # read a selection, and echo either a container name or the literal "all".
-# Returns 1 if the user cancels. Use running=0 to list stopped containers
+# Returns 2 if the user backs out (1 = nothing to pick). Use running=0 to list stopped containers
 # too (for Start/Resume), running=1 for only-running (for Stop/Restart/Logs).
 _pick_container() {
     local running="${1:-1}"
@@ -1930,7 +2068,7 @@ _pick_container() {
     local idx=1
     declare -a arr
     local all_statuses
-    all_statuses=$(_ps_autostart sudo docker 2>/dev/null)
+    all_statuses=$(_ps_autostart docker 2>/dev/null)
     while IFS= read -r n; do
         local status
         status=$(echo "$all_statuses" | awk -F'|' -v name="$n" '$1==name{print $2; exit}')
@@ -1940,15 +2078,13 @@ _pick_container() {
     done <<< "$names"
     echo -e "  ${BOLD}0)${NC} Back" >&2
     echo "" >&2
-    read -p "  Choose: " pick >&2
-    if [[ "$pick" == "a" || "$pick" == "A" ]]; then
-        echo "all"; return 0
-    elif [[ "$pick" == "0" || -z "$pick" ]]; then
-        return 1
-    elif [[ -n "${arr[$pick]:-}" ]]; then
-        echo "${arr[$pick]}"; return 0
-    fi
-    return 1
+    local pick
+    while :; do
+        _menu_choice pick "  Choose: " '[aA]|[0-9]+' || return 2
+        if [[ "$pick" == "a" || "$pick" == "A" ]]; then echo "all"; return 0; fi
+        if [[ -n "${arr[$pick]:-}" ]]; then echo "${arr[$pick]}"; return 0; fi
+        fail "Invalid choice." >&2
+    done
 }
 
 _services_action() {
@@ -1956,7 +2092,7 @@ _services_action() {
     local running_filter=1
     [[ "$action" == "start" ]] && running_filter=0
     local target
-    target=$(_pick_container "$running_filter") || { info "Cancelled."; return; }
+    target=$(_pick_container "$running_filter") || return $?
 
     local SCRIPT_DIR
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1964,14 +2100,14 @@ _services_action() {
     # Pre-flight: starting a container that bind-mounts the data drive while that
     # drive isn't mounted fails with "no such device" and silently writes empty
     # dirs to the system disk. Guard the data-backed services before we try.
-    if [[ "$action" == "start" ]]; then
+    if [[ "$action" == "start" || "$action" == "restart" ]]; then
         local _media _files
         _media=$(_env_get MUSIC_LOCATION "$SCRIPT_DIR/.env" 2>/dev/null)
         _files=$(_env_get FILES_LOCATION "$SCRIPT_DIR/.env" 2>/dev/null)
         case "$target" in
-            navidrome)   _require_data_mount "${_media:-/mnt/data/media}" || return 1 ;;
-            filebrowser) _require_data_mount "${_files:-/mnt/data}"       || return 1 ;;
-            all)         _require_data_mount "${_files:-/mnt/data}"       || return 1 ;;
+            navidrome)   _require_data_mount "${_media:-$(_data_defaults MUSIC_LOCATION)}" || return 1 ;;
+            filebrowser) _require_data_mount "${_files:-$(_data_defaults FILES_LOCATION)}"       || return 1 ;;
+            all)         _require_data_mount "${_files:-$(_data_defaults FILES_LOCATION)}"       || return 1 ;;
         esac
     fi
 
@@ -1983,7 +2119,7 @@ _services_action() {
             warn "This will stop ALL containers on the server."
             read -p "  Continue? [y/N] " -n 1 -r
             echo ""
-            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
         fi
         cd "$SCRIPT_DIR"
         case "$action" in
@@ -1991,7 +2127,7 @@ _services_action() {
                 # compose up -d creates anything missing but never re-applies a
                 # restart policy to an existing container, so the per-container
                 # rule runs after it (covers adguard/syncthing too).
-                sg docker -c "docker compose up -d"; rc=$?
+                _compose_up_quiet || { fail "docker compose up failed"; rc=1; }
                 _svc_power_all start || rc=1
                 ;;
             stop)    _svc_power_all stop    || rc=1 ;;
@@ -2003,11 +2139,11 @@ _services_action() {
         case "$target" in
             syncthing)
                 warn "Syncthing has a laptop + server instance."
-                info "Use ${BOLD}federver → 12${NC} to ${action} both sides."
+                info "Use ${BOLD}federver → 13${NC} to ${action} both sides."
                 return 0
                 ;;
             adguard)
-                info "Use ${BOLD}federver → 10${NC} to manage AdGuard."
+                info "Use ${BOLD}federver → 11${NC} to manage AdGuard."
                 return 0
                 ;;
         esac
@@ -2042,9 +2178,12 @@ _services_logs() {
         idx=$((idx + 1))
     done <<< "$names"
     echo ""
-    read -p "  Which container? " c
-    local name="${name_arr[$c]}"
-    [[ -z "$name" ]] && { fail "Invalid choice."; return 1; }
+    local c name=""
+    while [[ -z "$name" ]]; do
+        _menu_choice c "  Which container? " '[0-9]+' || return 2
+        name="${name_arr[$c]:-}"
+        [[ -n "$name" ]] || fail "Invalid choice."
+    done
     echo ""
     info "Last 50 lines from $name (Ctrl+C to exit follow mode)..."
     sg docker -c "docker logs --tail 50 -f '$name'" || true
@@ -2068,6 +2207,19 @@ _show_laptop_services() {
     echo ""
 }
 
+# Data-drive guard for the picker's start paths. The picker runs on the laptop
+# but the drive is on the server, so the check (and the .env it reads, same keys
+# and defaults as _services_action) runs there over ssh. Unreachable = refused.
+_picker_data_guard() { # navidrome|filebrowser|all
+    local var def
+    case "$1" in
+        navidrome)       var=MUSIC_LOCATION; def=$(_data_defaults MUSIC_LOCATION) ;;
+        filebrowser|all) var=FILES_LOCATION; def=$(_data_defaults FILES_LOCATION) ;;
+        *) return 0 ;;
+    esac
+    ssh "$SERVER_USER@$SERVER_IP" "$(declare -p GREEN RED YELLOW BOLD DIM NC _DRIVE_ROOTS; declare -f _env_get _drive_verdict _existing_ancestor _dest_drive_verdict _drive_mount_point _require_data_mount fail info); p=\$(_env_get $var \"\$HOME/privcloud/.env\" 2>/dev/null); _require_data_mount \"\${p:-$def}\""
+}
+
 # Unified service picker: shows laptop services + server containers in one
 # list. Runs locally on the laptop, SSHes once to get server container states.
 # Usage: _unified_service_picker start|stop|restart
@@ -2075,12 +2227,7 @@ _unified_service_picker() {
     local action="$1"
 
     # ── 1. Collect laptop service states ──
-    local ts_laptop="disconnected" st_laptop="stopped" ts_rec
-    ts_rec=$(_ts_state)
-    case "$ts_rec" in
-        Running*)    ts_laptop="connected ($(_ts_ip "$ts_rec"))" ;;
-        NeedsLogin*) ts_laptop="logged out" ;;
-    esac
+    local st_laptop="stopped"
     if systemctl --user is-active syncthing &>/dev/null; then
         st_laptop="running"
     elif ! command -v syncthing &>/dev/null; then
@@ -2094,15 +2241,6 @@ _unified_service_picker() {
         fail "Could not reach server."
         return 1
     }
-
-    # ── 3. Extract Tailscale server state ──
-    local ts_server="disconnected"
-    local ts_server_raw
-    ts_server_raw=$(ssh "$SERVER_USER@$SERVER_IP" "$(declare -f _ts_ipv4 _ts_state); _ts_state" 2>/dev/null) || true
-    case "$ts_server_raw" in
-        Running*)    ts_server="connected" ;;
-        NeedsLogin*) ts_server="logged out" ;;
-    esac
 
     # ── 4. Extract Syncthing server state from docker data ──
     local st_server="not created"
@@ -2130,13 +2268,9 @@ _unified_service_picker() {
 
     # Both-sides: fully running only if ALL sides are up. If any side is
     # down, the service shows in the Start picker (needs starting somewhere).
-    local ts_running=0 st_running=0
-    [[ "$ts_laptop" == connected* && "$ts_server" == "connected" ]] && ts_running=1
+    # Tailscale is not here: it carries remote access, so it lives only in federver -> 8.
+    local st_running=0
     [[ "$st_laptop" == "running" && "$st_server" == Up* ]] && st_running=1
-
-    # Tailscale
-    entries[$idx]="tailscale|Tailscale|B|laptop: $ts_laptop / server: $ts_server|$ts_running"
-    idx=$((idx + 1))
 
     # Syncthing (both-sides)
     entries[$idx]="syncthing|Syncthing|B|laptop: $st_laptop / server: $st_server|$st_running"
@@ -2217,28 +2351,56 @@ _unified_service_picker() {
     done
 
     echo -e "  ${BOLD}0)${NC} Back"
+    echo -e "  ${DIM}Tailscale: federver -> 8${NC}"
     echo ""
-    read -p "  Choose: " pick
+    local pick
+    while :; do
+        _menu_choice pick "  Choose: " '[aA]|[0-9]+' || return 2
+        [[ "$pick" == [aA] || -n "${pick_map[$pick]:-}" ]] && break
+        fail "Invalid choice."
+    done
 
     # ── 9. Execute choice ──
     if [[ "$pick" == "a" || "$pick" == "A" ]]; then
-        # All
+        # All = what the picker already collected: the laptop Syncthing plus every
+        # server container (the server's Syncthing is one of them). Skips are
+        # listed first, then ONE question (stop only; start/restart never ask).
+        local n_ctr=0 ctr_names="" cn cs lap_act=0 past
+        case "$action" in start) past=started ;; stop) past=stopped ;; *) past=restarted ;; esac
+        while IFS='|' read -r cn cs; do
+            [[ -z "$cn" ]] && continue
+            [[ "$action" == restart && "$cs" != Up* ]] && continue
+            n_ctr=$((n_ctr + 1)); ctr_names+="${ctr_names:+, }$cn"
+        done <<< "$server_data"
+        echo ""
+        case "$st_laptop:$action" in
+            "not installed":*) info "Syncthing (laptop): not installed - skipped" ;;
+            running:start)     info "Syncthing (laptop): already running - skipped" ;;
+            stopped:stop)      info "Syncthing (laptop): already stopped - skipped" ;;
+            *)                 lap_act=1 ;;
+        esac
+        [[ -z "$st_server_line" ]] && info "Syncthing (server): not installed - skipped"
+        info "Tailscale: not touched (manage it in federver -> 8)"
+        info "${action^} all: $( ((lap_act)) && echo "Syncthing on this laptop + ")$n_ctr server containers${ctr_names:+ ($ctr_names)}"
         if [[ "$action" == "stop" ]]; then
+            printf '  Continue? [y/N] '; read -n 1 -r
             echo ""
-            warn "This will stop ALL services (laptop + server)."
-            read -p "  Continue? [y/N] " -n 1 -r
-            echo ""
-            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+            [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
         fi
-        # Both-sides services
-        "_ts_${action}_both"
-        "_syncthing_${action}_both"
-        # Server containers via SSH
+        [[ "$action" == start || "$action" == restart ]] && { _picker_data_guard all || return 1; }
         local all_rc=0
+        if ((lap_act)); then
+            if systemctl --user "$action" syncthing 2>/dev/null; then
+                ok "syncthing (laptop) $past"
+            else
+                fail "syncthing (laptop): $action failed"; all_rc=1
+            fi
+        fi
         if [[ "$action" == start ]]; then
             # compose up -d creates what is missing but never re-applies a
             # restart policy; the per-container rule after it does.
-            ssh "$SERVER_USER@$SERVER_IP" "cd ~/privcloud && sg docker -c 'docker compose up -d'" || all_rc=1
+            ssh "$SERVER_USER@$SERVER_IP" "cd ~/privcloud && $(declare -f _compose _compose_up_quiet); _IMMICH_COMPOSE=docker-compose.yml _IMMICH_ENV=.env _compose_up_quiet" \
+                || { fail "docker compose up failed"; all_rc=1; }
         fi
         _svc_power_all_remote "$action" || all_rc=1
         if (( all_rc != 0 )); then
@@ -2249,16 +2411,7 @@ _unified_service_picker() {
         return 0
     fi
 
-    if [[ "$pick" == "0" || -z "$pick" ]]; then
-        info "Cancelled."
-        return 0
-    fi
-
-    local chosen="${pick_map[$pick]:-}"
-    if [[ -z "$chosen" ]]; then
-        fail "Invalid choice."
-        return 1
-    fi
+    local chosen="${pick_map[$pick]}"
 
     local cname
     cname=$(echo "$chosen" | cut -d'|' -f1)
@@ -2270,8 +2423,8 @@ _unified_service_picker() {
     # Handle "not created" containers
     if [[ "$state_text" == "not created" ]]; then
         case "$cname" in
-            adguard)   warn "Container doesn't exist. Use ${BOLD}federver → 10${NC} to install it." ;;
-            syncthing) warn "Container doesn't exist. Use ${BOLD}federver → 12${NC} to install it." ;;
+            adguard)   warn "Container doesn't exist. Use ${BOLD}federver → 11${NC} to install it." ;;
+            syncthing) warn "Container doesn't exist. Use ${BOLD}federver → 13${NC} to install it." ;;
             *)         warn "Container '$cname' doesn't exist." ;;
         esac
         return 0
@@ -2280,7 +2433,6 @@ _unified_service_picker() {
     # Both-sides services
     if [[ "$section" == "B" ]]; then
         case "$cname" in
-            tailscale)  "_ts_${action}_both" ;;
             syncthing)  "_syncthing_${action}_both" ;;
         esac
         return 0
@@ -2290,9 +2442,10 @@ _unified_service_picker() {
     if [[ "$action" == "stop" ]]; then
         warn "Stop ${BOLD}$cname${NC} on the server?"
         read -p "  [y/N] " -n 1 -r; echo ""
-        [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return 0; }
+        [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
     fi
 
+    [[ "$action" == start || "$action" == restart ]] && { _picker_data_guard "$cname" || return 1; }
     if ! _svc_power_remote "$action" "$cname"; then
         fail "${action^} failed: $cname"
         return 1
@@ -2311,7 +2464,7 @@ step_services_wrapper() {
     echo -e "  ${BOLD}6)${NC} Deploy / redeploy          ${DIM}<- first install or change data paths${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " svc_choice
+    local svc_choice; _menu_choice svc_choice "  Choose: " '[1-6]' || return 2
     case $svc_choice in
         1)
             # Status: show laptop services locally, then SSH for server status
@@ -2323,7 +2476,6 @@ step_services_wrapper() {
         4) _unified_service_picker restart ;;
         5) _on_server _services_logs ;;
         6) _on_server step_deploy ;;
-        0|*) return ;;
     esac
 }
 
@@ -2336,7 +2488,7 @@ step_services() {
     echo -e "  ${BOLD}6)${NC} Deploy / redeploy          ${DIM}<- first install or change data paths${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " svc_choice
+    local svc_choice; _menu_choice svc_choice "  Choose: " '[1-6]' || return 2
     case $svc_choice in
         1) _services_status ;;
         2) _services_action start ;;
@@ -2344,7 +2496,6 @@ step_services() {
         4) _services_action restart ;;
         5) _services_logs ;;
         6) step_deploy ;;
-        0|*) return ;;
     esac
 }
 
@@ -2368,10 +2519,9 @@ step_deploy() {
     echo ""
     read -p "  Base data path [Enter = /mnt/data, 0 = cancel]: " base_path
     if [[ "$base_path" == "0" ]]; then
-        info "Cancelled — no changes made."
-        return 0
+        return 3
     fi
-    base_path="${base_path:-/mnt/data}"
+    base_path="${base_path:-$(_data_defaults FILES_LOCATION)}"
     base_path="${base_path/#\~/$HOME}"
 
     # Set up .env
@@ -2379,14 +2529,14 @@ step_deploy() {
         cp "$SCRIPT_DIR/.env.example" "$SCRIPT_DIR/.env"
     fi
 
-    _set_env "UPLOAD_LOCATION" "${base_path}/immich/upload" "$SCRIPT_DIR/.env"
-    _set_env "DB_DATA_LOCATION" "${base_path}/immich/postgres" "$SCRIPT_DIR/.env"
-    _set_env "MEDIA_LOCATION" "${base_path}/media" "$SCRIPT_DIR/.env"
+    _set_env "UPLOAD_LOCATION" "$(_data_defaults UPLOAD_LOCATION "$base_path")" "$SCRIPT_DIR/.env"
+    _set_env "DB_DATA_LOCATION" "$(_data_defaults DB_DATA_LOCATION "$base_path")" "$SCRIPT_DIR/.env"
+    _set_env "MEDIA_LOCATION" "$(_data_defaults MEDIA_LOCATION "$base_path")" "$SCRIPT_DIR/.env"
 
     # MUSIC_LOCATION: preserve a custom folder set via Storage > Change music
     # location. Re-running Deploy used to silently revert it to the default,
     # which would also strip out the smart-playlist (.nsp) files inside it.
-    local default_music="${base_path}/media/My Music"
+    local default_music; default_music=$(_data_defaults MUSIC_LOCATION "$base_path")
     local existing_music example_music
     existing_music=$(_env_get MUSIC_LOCATION "$SCRIPT_DIR/.env")
     example_music=$(_env_get MUSIC_LOCATION "$SCRIPT_DIR/.env.example")
@@ -2404,7 +2554,7 @@ step_deploy() {
         _set_env "MUSIC_LOCATION" "$default_music" "$SCRIPT_DIR/.env"
     fi
 
-    _set_env "FILES_LOCATION" "${base_path}" "$SCRIPT_DIR/.env"
+    _set_env "FILES_LOCATION" "$(_data_defaults FILES_LOCATION "$base_path")" "$SCRIPT_DIR/.env"
 
     UPLOAD_LOCATION=$(_env_get UPLOAD_LOCATION "$SCRIPT_DIR/.env")
     DB_DATA_LOCATION=$(_env_get DB_DATA_LOCATION "$SCRIPT_DIR/.env")
@@ -2423,7 +2573,7 @@ step_deploy() {
     _install_smart_playlists
 
     cd "$SCRIPT_DIR"
-    if ! sg docker -c "docker compose up -d"; then
+    if ! _compose up -d; then
         echo ""
         fail "One or more containers failed to start."
         info "Check logs: ${BOLD}federver → 7 → 5${NC}  (or: docker compose logs)"
@@ -2495,21 +2645,42 @@ step_deploy() {
     step_logrotation
 }
 
-# Read a single KEY from .env without sourcing the file. `source` trips
-# on unquoted values with spaces (e.g. MUSIC_LOCATION=/mnt/data/media/My Music),
-# so we parse one line at a time, strip any surrounding quotes, and
-# preserve spaces verbatim.
+# The default for each data key under a base data path: _data_defaults KEY [BASE]
+# (BASE defaults to /mnt/data). The one table: step_deploy writes these into .env and
+# every fallback for a missing key reads them, so the two can never disagree;
+# .env.example holds the BASE=/mnt/data values (a test compares).
+_data_defaults() {
+    local base="${2:-/mnt/data}"
+    case "$1" in
+        FILES_LOCATION)   printf '%s\n' "$base" ;;
+        MEDIA_LOCATION)   printf '%s\n' "$base/media" ;;
+        MUSIC_LOCATION)   printf '%s\n' "$base/media/My Music" ;;
+        UPLOAD_LOCATION)  printf '%s\n' "$base/immich/upload" ;;
+        DB_DATA_LOCATION) printf '%s\n' "$base/immich/postgres" ;;
+        *) return 1 ;;
+    esac
+}
+
+# The one .env reader: _env_get KEY FILE prints KEY's value, nothing when the key or
+# file is missing. It never sources the file (`source` trips on unquoted values with
+# spaces, e.g. MUSIC_LOCATION=/mnt/data/media/My Music). One rule for every reader
+# (the generated disk-check's own envget follows it too; a test holds them equal):
+# the line must START with KEY (spaces around the name and the = are allowed), so a
+# commented-out "#KEY=..." never matches; a quoted value runs to its closing quote;
+# an unquoted one drops a trailing " # comment" and surrounding spaces.
 _env_get() {
-    local key="$1" file="$2"
-    [[ ! -f "$file" ]] && return 0
-    local line value
-    line=$(grep -E "^${key}=" "$file" 2>/dev/null | head -1)
-    [[ -z "$line" ]] && return 0
-    value="${line#${key}=}"
-    # Strip optional surrounding quotes (single or double)
-    value="${value%\"}"; value="${value#\"}"
-    value="${value%\'}"; value="${value#\'}"
-    echo "$value"
+    local key="$1" file="$2" line v
+    [[ -f "$file" ]] || return 0
+    line=$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$file" 2>/dev/null | head -1)
+    [[ -n "$line" ]] || return 0
+    v="${line#*=}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    case "$v" in
+        \"*) v="${v#\"}"; v="${v%%\"*}" ;;
+        \'*) v="${v#\'}"; v="${v%%\'*}" ;;
+        *) v="${v%%[[:space:]]#*}"; v="${v%"${v##*[![:space:]]}"}" ;;
+    esac
+    printf '%s\n' "$v"
 }
 
 # Populate a `mounts` array (in the caller's scope) with -v bind-mount
@@ -2525,13 +2696,9 @@ _syncthing_build_mounts() {
     data_path=$(_env_get FILES_LOCATION "$env_file")
     media_path=$(_env_get MEDIA_LOCATION "$env_file")
     upload=$(_env_get UPLOAD_LOCATION "$env_file")
-    [[ -z "$data_path"  ]] && data_path="/mnt/data/data"
-    [[ -z "$media_path" ]] && media_path="/mnt/data/media"
-    if [[ -n "$upload" ]]; then
-        immich_path=$(dirname "$upload")
-    else
-        immich_path="/home/$USER/data/immich"
-    fi
+    [[ -z "$data_path"  ]] && data_path="$(_data_defaults FILES_LOCATION)"
+    [[ -z "$media_path" ]] && media_path="$(_data_defaults MEDIA_LOCATION)"
+    immich_path=$(dirname "${upload:-$(_data_defaults UPLOAD_LOCATION)}")
 
     mounts=()
     local p seen=""
@@ -2555,14 +2722,10 @@ _syncthing_show_paths() {
     echo ""
     echo -e "  ${BOLD}Expected from .env (data / media / immich)${NC}"
     local data_path media_path upload immich_path
-    data_path=$(_env_get FILES_LOCATION "$env_file");   data_path="${data_path:-/mnt/data/data}"
-    media_path=$(_env_get MEDIA_LOCATION "$env_file"); media_path="${media_path:-/mnt/data/media}"
+    data_path=$(_env_get FILES_LOCATION "$env_file");   data_path="${data_path:-$(_data_defaults FILES_LOCATION)}"
+    media_path=$(_env_get MEDIA_LOCATION "$env_file"); media_path="${media_path:-$(_data_defaults MEDIA_LOCATION)}"
     upload=$(_env_get UPLOAD_LOCATION "$env_file")
-    if [[ -n "$upload" ]]; then
-        immich_path=$(dirname "$upload")
-    else
-        immich_path="/home/$USER/data/immich"
-    fi
+    immich_path=$(dirname "${upload:-$(_data_defaults UPLOAD_LOCATION)}")
     echo -e "    data:    $data_path"
     echo -e "    media:   $media_path"
     echo -e "    immich:  $immich_path"
@@ -2607,10 +2770,10 @@ _syncthing_uninstall() {
     echo -e "    ${GREEN}•${NC} /opt/syncthing/ — device identity (cert.pem/key.pem), config,"
     echo -e "      pairings, folder shares — so a future reinstall keeps the same ID"
     echo -e "    ${GREEN}•${NC} Syncthing on your laptop (systemd user service) untouched"
-    echo -e "    ${GREEN}•${NC} Core privcloud services untouched"
+    echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete syncthing || return 0
+    _confirm_delete syncthing || return 3
 
     info "Removing syncthing container..."
     sudo docker rm -f syncthing > /dev/null 2>&1 || true
@@ -2636,7 +2799,7 @@ _syncthing_reapply_paths() {
     info "Pairings and folder shares stay intact — they live under /opt/syncthing."
     read -p "  Continue? [y/N] " -n 1 -r
     echo ""
-    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return 0; }
+    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
 
     info "Stopping + removing container..."
     sudo docker rm -f syncthing > /dev/null 2>&1 || true
@@ -2782,7 +2945,7 @@ _syncthing_install() {
     echo -e "  ${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "  ${YELLOW}NEXT: Pair your devices${NC}"
     echo ""
-    echo -e "  Laptop is already installed (option 14 handled it)."
+    echo -e "  Laptop is already installed (option 13 handled it)."
     echo -e "  For ${BOLD}phones${NC}:"
     echo -e "    Android: install ${BOLD}Syncthing${NC} from F-Droid or Play Store"
     echo -e "    iOS:     install ${BOLD}Möbius Sync${NC} from the App Store"
@@ -2796,7 +2959,7 @@ _syncthing_install() {
     echo ""
     echo -e "  ${DIM}First-time server dashboard visit will prompt for GUI username${NC}"
     echo -e "  ${DIM}+ password — set them (the UI is LAN-reachable). After that,${NC}"
-    echo -e "  ${DIM}run federver → 15 (Save to pass) to back up the device identity${NC}"
+    echo -e "  ${DIM}run federver → 17 (Save to pass) to back up the device identity${NC}"
     echo -e "  ${DIM}— losing cert.pem/key.pem means re-pairing every client.${NC}"
     echo -e "  ${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
@@ -2850,30 +3013,47 @@ _syncthing_install_laptop() {
     echo ""
 }
 
+# True (and says why) when one side has no Syncthing to act on: not installed
+# there, or the server cannot be asked. Start/Stop/Restart All skip that side
+# instead of reporting a false failure. Side is Laptop or Server.
+_syncthing_skip() { # side
+    local st
+    if [[ "$1" == Laptop ]]; then
+        command -v syncthing &>/dev/null && return 1
+    else
+        st=$(_syncthing_server_probe)
+        case "$st" in
+            running|stopped) return 1 ;;
+            docker-error|unreachable) warn "Syncthing ($1): cannot reach it - skipped"; return 0 ;;
+        esac
+    fi
+    info "Syncthing ($1): not installed - skipped"
+    return 0
+}
+
 _syncthing_stop_both() {
     warn "Stop Syncthing on both laptop and server?"
     read -p "  [y/N] " -n 1 -r; echo ""
-    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! "$REPLY" =~ ^[Yy]$ ]] && { return 3; }
     info "Stopping..."
-    systemctl --user stop syncthing 2>/dev/null && ok "Laptop: stopped." || warn "Laptop: not running."
-    _svc_power_remote stop syncthing \
-        && ok "Server: stopped." || warn "Server: could not stop (is it installed?)."
+    _syncthing_skip Laptop || { systemctl --user stop syncthing 2>/dev/null && ok "Laptop: stopped." || warn "Laptop: not running."; }
+    _syncthing_skip Server || { _svc_power_remote stop syncthing \
+        && ok "Server: stopped." || warn "Server: could not stop."; }
 }
 
 _syncthing_start_both() {
     info "Starting Syncthing on both laptop and server..."
-    systemctl --user start syncthing 2>/dev/null && ok "Laptop: started." || warn "Laptop: failed to start."
-    # ssh -t for sudo TTY. NOT inside $() — that captures the prompt.
-    _svc_power_remote start syncthing \
+    _syncthing_skip Laptop || { systemctl --user start syncthing 2>/dev/null && ok "Laptop: started." || warn "Laptop: failed to start."; }
+    _syncthing_skip Server || { _svc_power_remote start syncthing \
         && ok "Server: started." \
-        || { warn "Server: failed to start."; info "If container has bad config: federver → 12 to reinstall."; }
+        || { warn "Server: failed to start."; info "If container has bad config: federver → 13 to reinstall."; }; }
 }
 
 _syncthing_restart_both() {
     info "Restarting Syncthing on both laptop and server..."
-    systemctl --user restart syncthing 2>/dev/null && ok "Laptop: restarted." || warn "Laptop: failed."
-    _svc_power_remote restart syncthing \
-        && ok "Server: restarted." || warn "Server: failed."
+    _syncthing_skip Laptop || { systemctl --user restart syncthing 2>/dev/null && ok "Laptop: restarted." || warn "Laptop: failed."; }
+    _syncthing_skip Server || { _svc_power_remote restart syncthing \
+        && ok "Server: restarted." || warn "Server: failed."; }
 }
 
 # Laptop half of the Syncthing uninstall. Returns 0 only if verified gone.
@@ -2933,10 +3113,10 @@ _syncthing_uninstall_both() {
     echo -e "  ${BOLD}Kept:${NC}"
     [[ "$side" != laptop ]] && echo -e "    ${GREEN}•${NC} Server: /opt/syncthing/ (identity, config, pairings)"
     [[ "$side" != server ]] && echo -e "    ${GREEN}•${NC} Laptop: ~/.local/state/syncthing/ (identity, config)"
-    echo -e "    ${GREEN}•${NC} Core privcloud services untouched"
+    echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete syncthing || return 0
+    _confirm_delete syncthing || return 3
 
     [[ "$side" != server ]] && { _syncthing_uninstall_laptop || rc=1; }
     [[ "$side" != laptop ]] && { _syncthing_uninstall_server_remote || rc=1; }
@@ -3033,7 +3213,7 @@ REMOTE_STATUS
     echo -e "  ${BOLD}9)${NC} ${RED}Uninstall both${NC}             ${DIM}<- remove from laptop + server${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " st_choice
+    local st_choice; _menu_choice st_choice "  Choose: " '[1-9]' || return 2
     case $st_choice in
         1) step_syncthing ;;
         2)
@@ -3050,7 +3230,6 @@ REMOTE_STATUS
         7) _on_server _syncthing_reapply_paths ;;
         8) ssh -t "$SERVER_USER@$SERVER_IP" "sudo docker logs --tail 50 -f syncthing" || true ;;
         9) _syncthing_uninstall_both ;;
-        0|*) return ;;
     esac
 }
 
@@ -3082,7 +3261,7 @@ _syncthing_server_step() {
     echo -e "  ${BOLD}9)${NC} ${RED}Uninstall${NC}                  ${DIM}<- stop + remove container, keep /opt/syncthing${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " st_choice
+    local st_choice; _menu_choice st_choice "  Choose: " '[1-9]' || return 2
     case $st_choice in
         1) _syncthing_status ;;
         2) _syncthing_show_device_id ;;
@@ -3096,7 +3275,6 @@ _syncthing_server_step() {
             sudo docker logs --tail 50 -f syncthing || true
             ;;
         9) _syncthing_uninstall ;;
-        0|*) return ;;
     esac
 }
 
@@ -3119,10 +3297,10 @@ _rdp_uninstall() {
     echo -e "  ${BOLD}Kept:${NC}"
     echo -e "    ${GREEN}•${NC} XFCE desktop packages (xfce4-session, xfwm4, xfce4-panel,"
     echo -e "      xfdesktop) — removing them is more disruptive than it's worth"
-    echo -e "    ${GREEN}•${NC} Core privcloud services untouched"
+    echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete xrdp || return 0
+    _confirm_delete xrdp || return 3
 
     local bad=0
     info "Stopping xrdp..."
@@ -3170,11 +3348,10 @@ step_remotedesktop() {
         echo -e "  ${BOLD}2)${NC} ${RED}Uninstall${NC}                ${DIM}<- removes xrdp, re-enables lightdm${NC}"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose: " rdp_choice
+        local rdp_choice; _menu_choice rdp_choice "  Choose: " '[12]' || return 2
         case "$rdp_choice" in
             1) info "Restarting xrdp..."; sudo systemctl restart xrdp && ok "Restarted." ;;
             2) _rdp_uninstall ;;
-            0|*) return ;;
         esac
         return 0
     fi
@@ -3331,18 +3508,17 @@ _wg_remove_peer() {
         idx=$((idx + 1))
     done <<< "$names"
     echo ""
-    read -p "  Which peer to remove? [number] " peer_choice
-
-    local peer_name="${name_arr[$peer_choice]:-}"
-    if [[ -z "$peer_name" ]]; then
-        fail "Invalid choice."
-        return
-    fi
+    local peer_choice peer_name=""
+    while [[ -z "$peer_name" ]]; do
+        _menu_choice peer_choice "  Which peer to remove? [number] " '[0-9]+' || return 2
+        peer_name="${name_arr[$peer_choice]:-}"
+        [[ -n "$peer_name" ]] || fail "Invalid choice."
+    done
 
     echo ""
     read -p "  Remove peer '${peer_name}'? [y/N] " -n 1 -r
     echo ""
-    [[ ! $REPLY =~ ^[Yy]$ ]] && { info "Cancelled."; return; }
+    [[ ! $REPLY =~ ^[Yy]$ ]] && { return 3; }
 
     # Remove the [Peer] block whose body contains "# <name>"
     # Paragraph-mode awk: RS="" treats blank-line-separated blocks as records.
@@ -3390,10 +3566,10 @@ _wg_uninstall() {
     echo -e "  ${BOLD}Kept:${NC}"
     echo -e "    ${GREEN}•${NC} /etc/wireguard/ — server + peer configs (so you can reinstall"
     echo -e "      without re-generating keys or re-scanning QR codes)"
-    echo -e "    ${GREEN}•${NC} Core privcloud services untouched"
+    echo -e "    ${GREEN}•${NC} Core services untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete wireguard || return 0
+    _confirm_delete wireguard || return 3
 
     local bad=0
     info "Stopping wg0..."
@@ -3455,10 +3631,9 @@ step_wireguard() {
         echo -e "  ${BOLD}6)${NC} ${RED}Uninstall${NC}                  ${DIM}<- remove wg-quick + package${NC}"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose [1/2/3/4/5/6/0]: " wg_action
+        local wg_action; _menu_choice wg_action "  Choose [1/2/3/4/5/6/0]: " '[1-6]' || return 2
 
         case $wg_action in
-            0) return 2 ;;
             1)
                 echo ""
                 if sudo wg show wg0 &>/dev/null; then
@@ -3491,19 +3666,21 @@ step_wireguard() {
                     idx=$((idx + 1))
                 done
                 echo ""
-                read -p "  Which peer? " peer_choice
-                local chosen="${conf_arr[$peer_choice]}"
-                if [[ -n "$chosen" ]]; then
-                    echo ""
-                    echo -e "  ${BOLD}Config for $(basename "$chosen" .conf):${NC}"
-                    echo ""
-                    sudo cat "$chosen"
-                    echo ""
-                    echo -e "  ${DIM}On laptop: fedvpn → 1 (setup) → paste above → Ctrl+D${NC}"
-                    echo -e "  ${DIM}On phone: WireGuard app → scan QR below${NC}"
-                    echo ""
-                    sudo cat "$chosen" | qrencode -t UTF8
-                fi
+                local peer_choice chosen=""
+                while [[ -z "$chosen" ]]; do
+                    _menu_choice peer_choice "  Which peer? " '[0-9]+' || return 2
+                    chosen="${conf_arr[$peer_choice]:-}"
+                    [[ -n "$chosen" ]] || fail "Invalid choice."
+                done
+                echo ""
+                echo -e "  ${BOLD}Config for $(basename "$chosen" .conf):${NC}"
+                echo ""
+                sudo cat "$chosen"
+                echo ""
+                echo -e "  ${DIM}On laptop: fedvpn → 1 (setup) → paste above → Ctrl+D${NC}"
+                echo -e "  ${DIM}On phone: WireGuard app → scan QR below${NC}"
+                echo ""
+                sudo cat "$chosen" | qrencode -t UTF8
                 return
                 ;;
             2)
@@ -3738,18 +3915,894 @@ PersistentKeepalive = 25"
     echo -e "  ${BOLD}Mac:${NC}    WireGuard app (brew or App Store) → import config"
 }
 
+# ── Manage Immich (the former `privcloud` script, merged in) ─────────────
+# federver -> 9. Every action runs on the server (_on_server hops there, so
+# `setup.sh --run step_immich_<action>` is also the scripting entry point) and
+# reads and writes the repo's own .env / docker-compose.yml on the server.
+# Single pass, like the other submenus: run one action, then back to the main menu.
 step_immich() {
-    if _is_server; then
-        if command -v privcloud &>/dev/null; then
-            privcloud
-        else
-            SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-            "$SCRIPT_DIR/privcloud"
-        fi
+    echo ""
+    echo -e "  ${BOLD}── Immich ──${NC}"
+    echo -e "  ${BOLD}1)${NC}  Status                      ${DIM}← containers, storage, recent errors${NC}"
+    echo -e "  ${BOLD}2)${NC}  Update                      ${DIM}← pull new Immich images, apply${NC}"
+    echo -e "  ${BOLD}3)${NC}  Install                     ${DIM}← check Docker, first-time config, pull images${NC}"
+    echo -e "  ${BOLD}4)${NC}  Config                      ${DIM}← change the photo storage location${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Photos ──${NC}"
+    echo -e "  ${BOLD}5)${NC}  Upload photos               ${DIM}← bulk-upload a folder on the server (Immich CLI)${NC}"
+    echo -e "  ${BOLD}6)${NC}  Fix Google Photos metadata  ${DIM}← Takeout export: dates and GPS${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Backup - One-time ──${NC}"
+    echo -e "  ${BOLD}7)${NC}  Back up now                 ${DIM}← copy photos + database to a drive now${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Backup - Scheduled ──${NC}"
+    echo -e "  ${BOLD}8)${NC}  Set up                      ${DIM}← weekly systemd timer, no downtime${NC}"
+    echo -e "  ${BOLD}9)${NC}  Status                      ${DIM}← schedule, next/last run, recent runs${NC}"
+    echo -e "  ${BOLD}10)${NC} Run now                     ${DIM}← start a backup in the background${NC}"
+    echo -e "  ${BOLD}11)${NC} ${RED}Remove${NC}                      ${DIM}← delete the schedule (keeps files)${NC}"
+    echo -e "  ${BOLD}0)${NC}  Back"
+    echo -e "  ${DIM}Start / Stop / Restart: federver → 7 (Manage services)${NC}"
+    echo ""
+    local c; _menu_choice c "  Choice [0-11]: " '[1-9]|1[01]' || return 2
+    case "$c" in
+        1)  _on_server step_immich_status ;;
+        2)  _on_server step_immich_update ;;
+        3)  _on_server step_immich_install ;;
+        4)  _on_server step_immich_config ;;
+        5)  _on_server step_immich_upload ;;
+        6)  _on_server step_immich_fix_gp ;;
+        7)  _on_server step_immich_backup_once ;;
+        8)  _on_server step_immich_backup ;;
+        9)  _on_server _immich_backup_status ;;
+        10) _on_server _immich_backup_run ;;
+        11) _on_server _immich_backup_remove ;;
+    esac
+}
+
+_IMMICH_ENV="$(dirname "$_FV_SELF")/.env"
+_IMMICH_COMPOSE="$(dirname "$_FV_SELF")/docker-compose.yml"
+# The compose services that are Immich (the file also holds Navidrome, FileBrowser,
+# Watchtower, Uptime Kuma). Install/Update name only these; lifecycle is federver -> 7.
+_IMMICH_SERVICES=(immich-server immich-machine-learning redis database)
+
+# The `privcloud` command is gone (federver -> 9 replaces it). Older installs
+# left a wrapper behind that now points at a file that no longer exists; remove it.
+_STALE_PRIVCLOUD_CMD=/usr/local/bin/privcloud
+_remove_stale_privcloud_cmd() {
+    [[ -e "$_STALE_PRIVCLOUD_CMD" || -L "$_STALE_PRIVCLOUD_CMD" ]] || return 0
+    info "Removing the old 'privcloud' command (one-time, needs sudo)..."
+    if sudo rm -f "$_STALE_PRIVCLOUD_CMD"; then
+        ok "Removed. Immich is now: federver -> 9"
     else
-        info "Opening Immich manager on the server via SSH..."
-        ssh -t "$SERVER_USER@$SERVER_IP" "cd ~/privcloud && GIT_TERMINAL_PROMPT=0 git pull --ff-only -q 2>/dev/null; ./privcloud"
+        warn "Could not remove the old 'privcloud' command ($_STALE_PRIVCLOUD_CMD) - it no longer works; remove it with sudo."
     fi
+}
+
+# The one compose helper for this checkout's stack (its compose file and .env, whatever the cwd).
+# Docker runs through the docker group: plain docker, or `sg docker` when the group was added in
+# this very login (the rule _svc_docker_fn uses).
+_compose() {
+    if docker info &>/dev/null; then docker compose -f "$_IMMICH_COMPOSE" --env-file "$_IMMICH_ENV" "$@"
+    else sg docker -c "$(printf '%q ' docker compose -f "$_IMMICH_COMPOSE" --env-file "$_IMMICH_ENV" "$@")"; fi
+}
+_immich_up()      { curl -s http://localhost:2283/api/server/ping 2>/dev/null | grep -q pong; }
+_immich_urls() {
+    local ip
+    ip=$(hostname -I | awk '{print $1}')
+    echo -e "  ${BOLD}Web UI:${NC}      http://localhost:2283"
+    echo -e "  ${BOLD}iPhone app:${NC}  http://${ip}:2283"
+}
+_immich_needs_selinux() { command -v getenforce &>/dev/null && [[ "$(getenforce 2>/dev/null)" == Enforcing ]]; }
+
+
+# docker-compose.yml is never edited by this script: the two Immich bind mounts carry
+# `:Z` in the tracked file. With SELinux Enforcing that relabels them; with SELinux off
+# docker's relabel step is a no-op (see the CHANGELOG entry), so one file serves both.
+_immich_fix_permissions() {
+    local upload_loc db_loc
+    upload_loc="$(_env_get UPLOAD_LOCATION "$_IMMICH_ENV")"
+    db_loc="$(_env_get DB_DATA_LOCATION "$_IMMICH_ENV")"
+    mkdir -p "$upload_loc" "$db_loc"
+    # 700, not 777: the Immich containers run as root, so they read/write these
+    # dirs regardless of owner - no reason to expose private photos or the
+    # database to every local user. (Postgres also requires its data dir to be
+    # 0700 and resets it on init, so 777 here was a misleading no-op anyway.)
+    chmod 700 "$db_loc" 2>/dev/null || true
+    chmod 700 "$upload_loc" 2>/dev/null || true
+}
+
+# Docker works for this user only after `sg docker` when the group was added in
+# this very login. Re-run the step (setup.sh --run <step>) under `sg docker`, once.
+_immich_docker_group() { # step
+    [[ "$DRY_RUN" == 1 || "${_IMMICH_SG_DONE:-}" == 1 ]] && return 0
+    docker info &>/dev/null && return 0
+    id -nG "$USER" 2>/dev/null | grep -qw docker || return 0
+    export _IMMICH_SG_DONE=1
+    exec sg docker "$(printf '%q ' "$_FV_SELF" --run "$1")"
+}
+
+# Make docker usable: start the daemon, add the user to the docker group, then
+# the same one-shot sg re-run as above. Start/stop/update/install call this;
+# status, upload and backup only use the group guard (they never start Docker).
+_immich_ensure_docker() { # step
+    _immich_docker_group "$1"
+    docker info &>/dev/null && return 0
+    local started=0
+    if ! systemctl is-active docker &>/dev/null; then
+        warn "Starting Docker..."
+        sudo systemctl start docker
+        sleep 2
+        started=1
+    fi
+    if ! docker info &>/dev/null; then
+        if ! id -nG "$USER" | grep -qw docker; then
+            warn "Adding you to the docker group..."
+            sudo usermod -aG docker "$USER"
+        fi
+        _immich_docker_group "$1"
+    fi
+    if docker info &>/dev/null; then
+        (( started )) && ok "Docker started."
+        return 0
+    fi
+    fail "Could not start Docker. Start it manually and try again."
+    return 1
+}
+
+# Compose gives some services restart: always, and an earlier Stop leaves
+# restart=no. After bringing Immich up, make each of its containers (only the
+# _IMMICH_SERVICES: a Navidrome stopped on purpose must stay stopped)
+# unless-stopped with the same rule the Services menu's Start applies
+# (_svc_power start: sets the policy, starts, reads both back). The stack is
+# already up, so a failure warns (visibly) and returns 0: it must not abort the
+# caller before it waits for Immich / reports the update.
+_immich_keep_autostart() {
+    local ids id rc=0
+    ids="$(_compose ps -aq "${_IMMICH_SERVICES[@]}")" || rc=1
+    if (( rc == 0 )); then
+        for id in $ids; do _svc_power start "$id" || rc=1; done
+    fi
+    if (( rc )); then
+        warn "Could not set autostart on the containers - they're running now but may not come back after a reboot. Use federver -> 7 -> 2 (Start)."
+    fi
+    return 0
+}
+
+_immich_need_env() {
+    [[ -f "$_IMMICH_ENV" ]] && return 0
+    fail "Not set up yet. Run: federver -> 9 -> Install"
+    return 1
+}
+
+# The one prompt rule of Manage Immich (federver -> 9): a path prompt names the current value
+# ("Enter keeps it") and accepts q = back; a write or a long step shows ONE summary, then ONE
+# confirm - [Y/n].
+# _ask_path OUTVAR LABEL [CURRENT]: sets OUTVAR (~ expanded, pasted quotes stripped); rc 3 on q.
+_ask_path() {
+    local -n _ap_out=$1
+    local _ap_ans
+    if [[ -n "${3:-}" ]]; then
+        read -rp "  $2 (Enter keeps it: $3, q = back): " _ap_ans
+        _ap_ans="${_ap_ans:-$3}"
+    else
+        read -rp "  $2 (q = back): " _ap_ans
+    fi
+    [[ "$_ap_ans" == q ]] && return 3
+    _ap_ans="${_ap_ans/#\~/$HOME}"
+    _ap_ans="${_ap_ans//\'/}"
+    _ap_out="${_ap_ans//\"/}"
+}
+_confirm_yn() { # question
+    local a
+    read -rp "  $1 [Y/n]: " a || return 1   # EOF / Ctrl-D is not a yes
+    [[ ! "$a" =~ ^[Nn] ]]
+}
+
+step_immich_install() {
+    _remove_stale_privcloud_cmd
+    info "Checks Docker, sets up the config and pulls the Immich images."
+    echo ""
+    if ! command -v docker &>/dev/null; then
+        warn "Docker not found. Installing..."
+        step_docker
+        fail "Docker was just installed - log out, SSH back in, then run Install again."
+        return 1
+    fi
+    ok "Docker: $(docker --version)"
+    _immich_ensure_docker "$FUNCNAME" || return 1
+    if ! docker compose version &>/dev/null; then
+        fail "Docker Compose not found. Run federver -> 5 (Install Docker)."
+        return 1
+    fi
+    ok "Docker Compose: found"
+
+    if [[ ! -f "$_IMMICH_ENV" ]]; then
+        echo ""
+        echo -e "  ${BOLD}First-time setup${NC}"
+        echo ""
+        step_immich_config || return 1
+    else
+        ok "Config: $(_env_get UPLOAD_LOCATION "$_IMMICH_ENV")"
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Install summary${NC}"
+    echo "    Config:  $_IMMICH_ENV"
+    echo "    Images:  ${_IMMICH_SERVICES[*]}  (several GB the first time)"
+    if ! _confirm_yn "Pull the images now?"; then
+        return 3
+    fi
+
+    _immich_fix_permissions
+    _immich_needs_selinux && ok "SELinux: Enforcing (the compose file's :Z labels apply)"
+
+    echo ""
+    echo -e "  ${BOLD}Pulling ${#_IMMICH_SERVICES[@]} images (first time takes a few minutes)...${NC}"
+    _compose pull "${_IMMICH_SERVICES[@]}" || { fail "Pulling the images failed."; return 1; }
+    echo ""
+    ok "Install complete. Next: federver -> 7 -> 6 (Deploy) starts Immich"
+}
+
+step_immich_status() {
+    _immich_docker_group "$FUNCNAME"
+
+    echo -e "  ${BOLD}System${NC}"
+    echo "    OS:       $(uname -sr)"
+    if command -v getenforce &>/dev/null; then
+        local se
+        se="$(getenforce 2>/dev/null)"
+        if [[ "$se" == Enforcing ]]; then
+            if grep -q ':Z' "$_IMMICH_COMPOSE" 2>/dev/null; then
+                ok "SELinux:  Enforcing (:Z labels present in docker-compose.yml)"
+            else
+                fail "SELinux:  Enforcing (docker-compose.yml lost its :Z labels - restore it: git checkout docker-compose.yml)"
+            fi
+        else
+            echo "    SELinux:  $se"
+        fi
+    fi
+    echo ""
+
+    echo -e "  ${BOLD}Docker${NC}"
+    if command -v docker &>/dev/null; then
+        ok "Engine:   $(docker --version | sed 's/Docker version //')"
+    else
+        fail "Engine:   not installed"
+    fi
+    local compose_ok=false
+    if docker compose version &>/dev/null; then
+        compose_ok=true
+        ok "Compose:  found"
+    else
+        fail "Compose:  not found"
+    fi
+    echo ""
+
+    echo -e "  ${BOLD}Storage${NC}"
+    local upload_loc db_loc
+    upload_loc="$(_env_get UPLOAD_LOCATION "$_IMMICH_ENV")"
+    db_loc="$(_env_get DB_DATA_LOCATION "$_IMMICH_ENV")"
+
+    if [[ -n "$upload_loc" && -d "$upload_loc" ]]; then
+        local usage avail
+        usage="$(du -sh "$upload_loc" 2>/dev/null | awk '{print $1}')"
+        avail="$(df -h "$upload_loc" 2>/dev/null | awk 'NR==2{print $4}')"
+        ok "Photos:   $upload_loc ($usage used, $avail free)"
+    elif [[ -n "$upload_loc" ]]; then
+        fail "Photos:   $upload_loc (missing)"
+    else
+        fail "Photos:   not configured"
+    fi
+
+    if [[ -n "$db_loc" && -d "$db_loc" ]]; then
+        ok "Database: $db_loc"
+    elif [[ -n "$db_loc" ]]; then
+        fail "Database: $db_loc (missing)"
+    fi
+
+    echo "    Version:  $(_env_get IMMICH_VERSION "$_IMMICH_ENV" | grep . || echo "not set")"
+    echo "    Change:   federver -> 9 -> Config"
+    echo ""
+
+    echo -e "  ${BOLD}Containers${NC}"
+    if $compose_ok; then
+        local has_containers=false line
+        while IFS= read -r line; do
+            has_containers=true
+            if grep -q "(healthy)" <<<"$line"; then
+                echo -e "  ${GREEN}  $line${NC}"
+            elif grep -q "NAME" <<<"$line"; then
+                echo "    $line"
+            elif grep -qi "exit\|restart\|unhealthy" <<<"$line"; then
+                echo -e "  ${RED}  $line${NC}"
+            else
+                echo -e "  ${YELLOW}  $line${NC}"
+            fi
+        done < <(_compose ps --format "table {{.Name}}\t{{.Status}}" "${_IMMICH_SERVICES[@]}" 2>/dev/null)
+
+        if ! $has_containers; then
+            warn "No Immich containers running."
+            echo ""
+            info "Run: federver -> 7 -> 2 (Start Immich)"
+            return 0
+        fi
+    fi
+    echo ""
+
+    if _immich_up; then
+        ok "Immich is responding"
+        echo ""
+        local ip
+        ip=$(hostname -I | awk '{print $1}')
+        echo -e "  ${BOLD}Web UI:${NC}   http://localhost:2283"
+        echo -e "  ${BOLD}Network:${NC}  http://${ip}:2283"
+    else
+        fail "Immich is NOT responding on port 2283"
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Recent errors${NC}"
+    local errors_found=false container err_lines eline
+    for container in "${_IMMICH_SERVICES[@]}"; do
+        if $compose_ok && [[ -n "$(_compose ps -aq "$container" 2>/dev/null)" ]]; then
+            err_lines="$(_compose logs --no-color --no-log-prefix --tail 50 "$container" 2>&1 | grep -iE 'error|fatal|panic|failed|exception|denied' | tail -3)"
+            if [[ -n "$err_lines" ]]; then
+                errors_found=true
+                echo -e "  ${RED}-- $container --${NC}"
+                while IFS= read -r eline; do
+                    echo "    $eline"
+                done <<<"$err_lines"
+            fi
+        fi
+    done
+    $errors_found || ok "No recent errors."
+    return 0
+}
+
+step_immich_config() {
+    local current_loc current_db default_loc upload_loc db_loc db_pass kept=0 pw_changed=0
+    current_loc="$(_env_get UPLOAD_LOCATION "$_IMMICH_ENV")"
+    current_db="$(_env_get DB_DATA_LOCATION "$_IMMICH_ENV")"
+    [[ -n "$current_loc" ]] && echo "  Photos:   $current_loc"
+    [[ -n "$current_db" ]] && echo "  Database: $current_db"
+
+    default_loc="${current_loc:-$HOME/privcloud/photos}"
+    if [[ -n "$current_loc" ]]; then
+        read -rp "  Photo storage path (Enter keeps it): " upload_loc
+    else
+        read -rp "  Photo storage path (Enter = $default_loc): " upload_loc
+    fi
+    upload_loc="${upload_loc:-$default_loc}"
+    upload_loc="${upload_loc/#\~/$HOME}"
+    [[ -n "$current_loc" && "$upload_loc" == "$current_loc" ]] && kept=1
+
+    if (( kept )); then
+        # Same path: touch neither directory nor DB_DATA_LOCATION.
+        db_loc="$current_db"
+    else
+        if ! mkdir -p "$upload_loc" 2>/dev/null; then
+            fail "Cannot create directory: $upload_loc"
+            return 1
+        fi
+        if [[ -n "$current_db" ]]; then
+            # Moving a live Postgres directory is out of scope: an existing one stays.
+            db_loc="$current_db"
+            info "Database path unchanged: $db_loc"
+        else
+            db_loc="$(dirname "$upload_loc")/postgres"
+            mkdir -p "$db_loc"
+        fi
+    fi
+
+    db_pass="$(_env_get DB_PASSWORD "$_IMMICH_ENV")"
+    if [[ -z "$db_pass" || "$db_pass" == changeme_use_a_real_password ]]; then
+        db_pass="privcloud_$(head -c 16 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 16)"
+    fi
+
+    if [[ -f "$_IMMICH_ENV" ]]; then
+        # Existing .env: touch only what this step asks for; MEDIA/MUSIC/FILES
+        # and every other key stay as they are. The password changes only when it
+        # is still the .env.example placeholder (the documented flow).
+        (( kept )) || { _set_env UPLOAD_LOCATION "$upload_loc" "$_IMMICH_ENV"
+                        _set_env DB_DATA_LOCATION "$db_loc" "$_IMMICH_ENV"; }
+        [[ "$db_pass" == "$(_env_get DB_PASSWORD "$_IMMICH_ENV")" ]] || { _set_env DB_PASSWORD "$db_pass" "$_IMMICH_ENV"; pw_changed=1; }
+        chmod 600 "$_IMMICH_ENV" 2>/dev/null || true
+    else
+        # First time: holds the DB password - create it 0600 from the start (umask
+        # in a subshell, no world-readable window) rather than create-then-chmod.
+        ( umask 077
+          cat > "$_IMMICH_ENV" << EOF
+UPLOAD_LOCATION=${upload_loc}
+DB_DATA_LOCATION=${db_loc}
+IMMICH_VERSION=v3
+DB_PASSWORD=${db_pass}
+DB_USERNAME=postgres
+DB_DATABASE_NAME=immich
+EOF
+        )
+    fi
+
+    if (( kept && ! pw_changed )); then
+        return 3   # Enter / same path, and nothing was written: run_step says "Nothing changed"
+    fi
+    ok "Config saved."
+    echo "    Photos:   $upload_loc"
+    echo "    Database: $db_loc"
+}
+
+step_immich_update() {
+    _remove_stale_privcloud_cmd
+    _immich_need_env || return 1
+    _immich_ensure_docker "$FUNCNAME" || return 1
+
+    # Snapshot current image IDs. Track the tag actually in use (IMMICH_VERSION),
+    # not a hardcoded :release, so the update diff is meaningful when pinned to v3.
+    local ver before_server before_ml after_server after_ml
+    ver="$(_env_get IMMICH_VERSION "$_IMMICH_ENV")"
+    ver="${ver:-release}"
+    before_server="$(docker images -q "ghcr.io/immich-app/immich-server:${ver}" 2>/dev/null || echo "")"
+    before_ml="$(docker images -q "ghcr.io/immich-app/immich-machine-learning:${ver}" 2>/dev/null || echo "")"
+
+    info "Checking for updates..."
+    _compose pull --quiet "${_IMMICH_SERVICES[@]}" 2>/dev/null || { fail "Could not pull the images. Check the server's internet connection."; return 1; }
+
+    after_server="$(docker images -q "ghcr.io/immich-app/immich-server:${ver}" 2>/dev/null || echo "")"
+    after_ml="$(docker images -q "ghcr.io/immich-app/immich-machine-learning:${ver}" 2>/dev/null || echo "")"
+
+    if [[ "$before_server" == "$after_server" && "$before_ml" == "$after_ml" ]]; then
+        ok "Already up to date."
+        return 0
+    fi
+
+    echo ""
+    [[ "$before_server" != "$after_server" ]] && warn "Server:           $before_server -> $after_server"
+    [[ "$before_ml" != "$after_ml" ]]         && warn "Machine Learning: $before_ml -> $after_ml"
+    echo ""
+
+    local confirm
+    read -rp "  Apply update? [Y/n]: " confirm
+    if [[ "$confirm" =~ ^[Nn] ]]; then
+        warn "Cancelled. New images are pulled but containers unchanged."
+        return 0
+    fi
+
+    echo ""
+    _compose up -d "${_IMMICH_SERVICES[@]}" || { fail "docker compose up failed."; return 1; }
+    _immich_keep_autostart
+
+    echo ""
+    ok "Update applied. Pruning old images..."
+    docker image prune -f 2>/dev/null | tail -1
+    echo ""
+    ok "Done."
+}
+
+# True when Immich accepts the API key. It goes in on stdin (-H @-), never on the arg list
+# (visible to other local users via `ps`).
+# _immich_key_code prints the HTTP status ("000" when Immich did not answer); _immich_key_ok = 2xx.
+_immich_key_code() { curl -s -o /dev/null -w '%{http_code}' -H @- http://localhost:2283/api/users/me <<<"x-api-key: $1" 2>/dev/null || true; }
+_immich_key_ok() { [[ "$(_immich_key_code "$1")" == 2* ]]; }
+# One line for a rejected key, by the status Immich answered with.
+_immich_key_fail() {
+    case "$1" in
+        401) fail "This key is not on this Immich server (deleted, mistyped or from another server) - create one: Account Settings → API Keys → New API Key, with All permissions (the secret is shown only once)" ;;
+        403) fail "This key lacks permissions - create one with \"All\" permissions (upload needs asset.upload)" ;;
+        *)   fail "Could not check the key (HTTP $1)" ;;
+    esac
+}
+
+step_immich_upload() {
+    info "Bulk-uploads a photo folder on the server into Immich (Immich CLI)."
+    echo ""
+    _immich_docker_group "$FUNCNAME"
+
+    if ! _immich_up; then
+        fail "Immich is not running. Start it first: federver -> 7 -> 2 (Start)"
+        return 1
+    fi
+
+    # Immich CLI runs as a one-shot Docker container - no Node.js/npm on the host,
+    # and it reuses the Docker that already runs the stack. The image is the
+    # official one, pulled once and cached.
+    local cli_image="ghcr.io/immich-app/immich-cli:latest"
+    if ! docker image inspect "$cli_image" &>/dev/null; then
+        warn "Fetching Immich CLI image (one-time)..."
+        if ! docker pull "$cli_image"; then
+            fail "Failed to pull Immich CLI image: $cli_image"
+            info "Check the server's internet connection and Docker, then retry."
+            return 1
+        fi
+    fi
+    ok "Immich CLI: $(docker run --rm "$cli_image" --version 2>/dev/null)"
+    echo ""
+
+    # API key: a saved one is checked first (/api/users/me); valid = Enter keeps it. The file is
+    # 600 under a 700 dir, the key is read silently and only ever on stdin / by env name.
+    local api_key="" saved="" code="" attempts=0 keyf="${XDG_CONFIG_HOME:-$HOME/.config}/federver/immich-api-key"
+    [[ -r "$keyf" ]] && saved="$(<"$keyf")"
+    if [[ -n "$saved" ]]; then
+        if _immich_key_ok "$saved"; then
+            ok "API key: saved (Enter keeps it, or paste a new one)"
+        else
+            warn "The saved API key was rejected - paste a new one."
+            saved=""
+        fi
+    fi
+    while (( attempts < 3 )); do
+        read -rsp "  API key${saved:+ (Enter keeps the saved one)} (from http://localhost:2283 -> Account Settings -> API Keys, q = back): " api_key
+        echo ""
+        [[ "$api_key" == q ]] && return 3
+        if [[ -z "$api_key" && -n "$saved" ]]; then
+            api_key="$saved"
+            break
+        fi
+
+        if [[ -z "$api_key" ]]; then
+            fail "No API key provided."
+            attempts=$((attempts + 1))
+            continue
+        fi
+
+        echo "  Key received: ****${api_key: -4} (${#api_key} characters)"
+        code=$(_immich_key_code "$api_key")
+        if [[ "$code" == 2* ]]; then
+            ( umask 077; mkdir -p "$(dirname "$keyf")"; printf '%s\n' "$api_key" > "$keyf" )
+            chmod 600 "$keyf" 2>/dev/null || true
+            break
+        fi
+
+        attempts=$((attempts + 1))
+        _immich_key_fail "$code"
+        if (( attempts < 3 )); then
+            info "Try again ($((3 - attempts)) attempts left)."
+        else
+            fail "Giving up."
+            return 1
+        fi
+    done
+    (( attempts < 3 )) || return 1   # three empty answers: the loop ended without a key
+    ok "API key valid."
+    echo ""
+
+    local photo_path
+    _ask_path photo_path "Path to photos folder" || return 3
+
+    if [[ -z "$photo_path" || ! -d "$photo_path" ]]; then
+        fail "Not a valid directory: $photo_path"
+        return 1
+    fi
+
+    # Albums vs flat. --album makes the Immich CLI create one album per source
+    # subfolder (named after the folder); flat just adds everything to the
+    # timeline. Default (Enter / anything but 1) is flat.
+    local album_flag="" album_choice
+    echo ""
+    echo "  How should the folders under this path be imported?"
+    echo -e "    ${BOLD}1)${NC} Albums  ${DIM}<- one album per subfolder (keeps your folder names)${NC}"
+    echo -e "    ${BOLD}2)${NC} Flat    ${DIM}<- everything into the timeline, no albums${NC}"
+    read -rp "  Choose [1/2] (Enter = Flat): " album_choice
+    if [[ "$album_choice" == 1 ]]; then
+        album_flag="--album"
+        ok "Albums: one per folder."
+    else
+        ok "Flat import (no albums)."
+    fi
+
+    local file_count
+    file_count="$(find "$photo_path" -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.heic' -o -iname '*.heif' -o -iname '*.gif' -o -iname '*.mp4' -o -iname '*.mov' -o -iname '*.avi' \) | wc -l)"
+    echo ""
+    echo -e "  ${BOLD}Ready to upload $file_count media files from:${NC}"
+    echo "    $photo_path"
+    echo ""
+    if ! _confirm_yn "Continue?"; then
+        return 3
+    fi
+
+    echo ""
+    # Mount the photos read-only at /import and upload from there. --network host
+    # lets the CLI reach Immich on localhost:2283; label=disable avoids SELinux
+    # relabeling the user's photo folder. Allocate a TTY only when we have one.
+    local tflag=""
+    [[ -t 1 ]] && tflag="-t"
+    # Pass the key by NAME (-e IMMICH_API_KEY), inheriting its value from the
+    # environment, so the secret is never on the `docker run` argv (which `ps`
+    # would expose to other local users).
+    IMMICH_API_KEY="$api_key" docker run --rm $tflag \
+        --security-opt label=disable \
+        --network host \
+        -e IMMICH_INSTANCE_URL="http://localhost:2283/api" \
+        -e IMMICH_API_KEY \
+        -v "$photo_path":/import:ro \
+        "$cli_image" upload --recursive $album_flag /import || { fail "Upload failed."; return 1; }
+
+    echo ""
+    ok "Upload complete. Browse your photos at http://localhost:2283"
+}
+
+step_immich_fix_gp() {
+    info "Restores dates and GPS coordinates that Google strips from Takeout exports."
+    echo ""
+
+    local input_path
+    _ask_path input_path "Path to folder with takeout zips (or a single .zip)" || return 3
+
+    if [[ -z "$input_path" ]]; then
+        fail "No path provided."
+        return 1
+    fi
+
+    if [[ ! -e "$input_path" ]]; then
+        fail "Not found: $input_path"
+        return 1
+    fi
+
+    # Same zip rule as scripts/google-takeout-fix.sh: takeout-*.zip, else any zip, in the folder.
+    local zdir zips=() z total=0 avail
+    [[ -f "$input_path" ]] && zdir="$(dirname "$(realpath "$input_path")")" || zdir="$(realpath "$input_path")"
+    shopt -s nullglob
+    zips=("$zdir"/takeout-*.zip)
+    (( ${#zips[@]} )) || zips=("$zdir"/*.zip)
+    shopt -u nullglob
+    if (( ${#zips[@]} == 0 )); then
+        fail "No zip files found in $zdir"
+        return 1
+    fi
+    for z in "${zips[@]}"; do total=$(( total + $(stat -c %s "$z" 2>/dev/null || echo 0) )); done
+    avail="$(df -B1 --output=avail "$zdir" 2>/dev/null | tail -n 1 | tr -d ' ')"
+    echo ""
+    echo -e "  ${BOLD}Takeout fix summary${NC}"
+    echo "    Zips:    ${#zips[@]} ($(numfmt --to=iec "$total"))"
+    echo "    Output:  $zdir/extracted"
+    echo "    Free:    $(numfmt --to=iec "${avail:-0}") on that disk"
+    if [[ -n "$avail" ]] && (( avail < total )); then
+        fail "Not enough free space: the zips unpack to at least their own size ($(numfmt --to=iec "$total")). Free up space or move them - nothing was started."
+        return 1
+    fi
+    _confirm_yn "Extract and fix now?" || return 3
+
+    # Any failure is rc 1 (FAILED): the script's own exit code (unzip's 2, 3) must not read as Back / Nothing changed.
+    bash "$(dirname "$_FV_SELF")/scripts/google-takeout-fix.sh" "$input_path" || return 1
+}
+
+# One-time Immich backup to a drive (federver -> 9 -> Backup - One-time -> Back up now). Asks the
+# questions, then runs the ONE backup script with --once (see _immich_backup_script):
+# the same layout (<dest>/immich/photos + db/), excludes and database dump as the
+# scheduled backup. Append by default; a mirror needs the same source guard, preview
+# and typed confirmation as a sync (_mirror_gate / _mirror_confirm), and the script
+# refuses it again on its own when the source is empty or its drive is not mounted.
+step_immich_backup_once() {
+    _immich_docker_group "$FUNCNAME"
+
+    local upload_loc db_loc
+    upload_loc="$(_env_get UPLOAD_LOCATION "$_IMMICH_ENV")"
+    db_loc="$(_env_get DB_DATA_LOCATION "$_IMMICH_ENV")"
+
+    if [[ -z "$upload_loc" || -z "$db_loc" ]]; then
+        fail "Not configured yet. Run: federver -> 9 -> Install"
+        return 1
+    fi
+    info "Needs sudo to read the photo library and dump the database…"
+    if ! sudo -v; then
+        fail "Need sudo to read the photos and run the backup - nothing was started."
+        return 1
+    fi
+
+    # What to back up
+    echo "  What to back up:"
+    echo -e "    ${BOLD}1)${NC} Both  ${DIM}<- photos + database (default)${NC}"
+    echo -e "    ${BOLD}2)${NC} Photos only"
+    echo -e "    ${BOLD}3)${NC} Database only"
+    echo -e "    ${BOLD}0)${NC} Back"
+    echo ""
+    local scope
+    while :; do
+        read -rp "  Choose [0-3] (default: 1): " scope || scope=0
+        [[ "$scope" =~ ^(1|2|3|0|q|)$ ]] && break
+        fail "Invalid choice."
+    done
+    local do_photos=true do_db=true scope_name=both scope_text="Photos + database"
+    case "$scope" in
+        2)        do_db=false; scope_name=photos; scope_text="Photos only" ;;
+        3)        do_photos=false; scope_name=db; scope_text="Database only" ;;
+        1|"")     ;;
+        0|q)      return 2 ;;
+    esac
+
+    # Show what we're backing up (size only what we'll copy)
+    local photos_size="-" db_size="-"
+    $do_photos && info "Measuring photo library…"
+    $do_photos && photos_size="$(set -o pipefail; sudo du -sh --block-size=1G "$upload_loc" 2>/dev/null | awk '{print $1" GB"}' || echo "unknown")"
+    $do_db     && db_size="$(set -o pipefail; sudo du -sh --block-size=1M "$db_loc" 2>/dev/null | awk '{print $1" MB"}' || echo "unknown")"
+    $do_photos && echo "    Photos:   $upload_loc ($photos_size)"
+    $do_db     && echo "    Database: $db_loc ($db_size)"
+    echo ""
+
+    # Get destination. An existing schedule's destination is the default: the same
+    # folder means the library is copied once, not twice.
+    local dest def_dest
+    def_dest=$(_configured_backup_dir)
+    read -rp "  Backup destination (e.g. /run/media/$USER/External${def_dest:+, Enter = $def_dest}): " dest
+    dest="${dest:-$def_dest}"
+    dest="${dest/#\~/$HOME}"
+    dest="${dest//\'/}"
+    dest="${dest//\"/}"
+    dest="${dest%/}"
+
+    if [[ -z "$dest" || ! -d "$dest" ]]; then
+        fail "Not a valid directory: $dest"
+        return 1
+    fi
+
+    local dv; dv=$(_dest_drive_verdict "$dest")
+    if [[ "$dv" != ok ]]; then
+        fail "Backup SKIPPED - destination $dest is not on a mounted drive ($dv), nothing written"
+        return 1
+    fi
+
+    local backup_dir="$dest/immich"
+    local avail
+    avail="$(df -h "$dest" 2>/dev/null | awk 'NR==2{print $4}')"
+    echo ""
+    echo "    Destination: $backup_dir/   (available on drive: $avail)"
+    if [[ -d "$dest/privcloud-backup" ]]; then
+        info "Found $dest/privcloud-backup/ - the old one-time layout. This backup goes to $backup_dir/;"
+        info "once you have checked it, delete the old folder by hand (nothing here deletes it)."
+    fi
+    echo ""
+
+    # Photo copy mode (only relevant when copying photos): append, or a mirror that
+    # first passes the source guard + preview and then the deletion question.
+    local sync_mode=append mirror_flag=()
+    if $do_photos; then
+        local excl="" e
+        for e in "${_IMMICH_EXCLUDES[@]}"; do excl+=" --exclude=$(_shq "$e")"; done
+        _mirror_gate localsudo "$upload_loc" "$backup_dir/photos" "rsync -a$excl $(_shq "$upload_loc/") $(_shq "$backup_dir/photos/")" local "$backup_dir/photos" || return
+        if [[ "$sync_mode" == mirror ]]; then
+            echo ""
+            _mirror_banner
+            _mirror_confirm || return 3
+        fi
+    fi
+
+    # One summary, one question. A mirror already passed its own typed deletion question, which
+    # is the confirmation for the whole run, so it is not asked a second time.
+    if [[ "$sync_mode" != mirror ]]; then
+        echo ""
+        echo -e "  ${BOLD}Backup summary${NC}"
+        echo "    Scope:        $scope_text"
+        echo "    Destination:  $backup_dir/"
+        $do_photos && echo "    Mode:         append only"
+        _confirm_yn "Start backup?" || return 3
+    fi
+
+    # The ONE script: the installed one when it is current, else the same generator
+    # into a temp file (with a temp config) - no second implementation.
+    local script=$_IMMICH_BACKUP_BIN tmp="" conf_tmp="" res args=(--once --dest "$dest" --scope "$scope_name") rc=0 runner
+    [[ "$sync_mode" == mirror ]] && args+=(--mirror)
+    res=$(mktemp) || { fail "Could not create a temp file - nothing was backed up."; return 1; }
+    trap "rm -f '$res'; trap - RETURN" RETURN
+    if [[ ! -x "$script" ]] || _immich_backup_outdated; then
+        tmp=$(mktemp) && conf_tmp=$(mktemp) || { rm -f "$tmp"; fail "Could not create a temp file - nothing was backed up."; return 1; }
+        trap "rm -f '$res' '$tmp' '$conf_tmp'; trap - RETURN" RETURN
+        _immich_backup_conf "$(dirname "$_IMMICH_ENV")" "$dest" 0 > "$conf_tmp"
+        _immich_backup_script "$conf_tmp" "$_IMMICH_BACKUP_LOG" > "$tmp"
+        script=$tmp
+        bash -n "$script" || { fail "The generated backup script has a syntax error - nothing was backed up."; return 1; }
+        runner=(sudo bash "$script")
+    else
+        runner=(sudo "$script")
+    fi
+    echo ""
+    # The script's own timestamped lines are kept in $res and read for the result block, not echoed.
+    local t0=$SECONDS ph_size=""
+    if $do_photos && [[ "$photos_size" != unknown ]]; then ph_size=$photos_size; fi
+    "${runner[@]}" "${args[@]}" > "$res" 2>&1 &
+    _immich_once_wait $! "$res" "$db_size" || rc=$?
+    _immich_once_result "$rc" "$res" "$backup_dir" "$scope_name" "$ph_size" "$((SECONDS - t0))"
+}
+
+# Screen side of the one-time backup: waits for the script (pid $1, output in file $2, read by
+# _immich_once_result) and shows only what the user waits on, as it starts. $3 = database size
+# text. On a terminal the photo copy ticks in place (the same \r ticker as the mirror preview):
+# elapsed time, files and bytes copied so far, counted from the F|bytes|name lines rsync writes.
+# Ctrl-C stops the script and returns 130.
+_immich_once_wait() {
+    local pid=$1 res=$2 shown_db=0 shown_ph=0 shown_cold=0 t0 el nf nb intr=0 oldtrap rc=0
+    oldtrap=$(trap -p INT)
+    trap 'intr=1; kill "$pid" 2>/dev/null' INT
+    while :; do
+        (( shown_db )) || { grep -q "Dumping database" "$res" 2>/dev/null && { echo "  Dumping database${3:+ ($3)}…"; shown_db=1; }; }
+        (( shown_cold )) || { grep -q "Immich is stopped" "$res" 2>/dev/null && { echo "  Immich is stopped - copying the database files directly"; shown_cold=1; }; }
+        if (( ! shown_ph )) && grep -q "Syncing photos" "$res" 2>/dev/null; then
+            shown_ph=1; t0=$SECONDS
+            [[ -t 1 ]] || echo "  Syncing photos…"
+        fi
+        [[ " $(jobs -rp) " == *" $pid "* ]] || break   # our own running child, whatever its uid (kill -0 gets EPERM on a sudo/root child)
+        if [[ -t 1 ]] && (( shown_ph )); then
+            el=$((SECONDS - t0))
+            read -r nf nb < <(awk -F'|' '$1 == "F" && $3 !~ /\/$/ { n++; b += $2 } END { print n + 0, b + 0 }' "$res")
+            _tick "$(printf '  Syncing photos… %dm %02ds, %s files so far, %s' $((el / 60)) $((el % 60)) "$(_commas "$nf")" "$(_size_h "$nb")")"
+        fi
+        sleep 0.5
+    done
+    [[ -t 1 ]] && (( shown_ph )) && printf '\r\033[K  Syncing photos… done\n'
+    wait "$pid" || rc=$?
+    if [[ -n "$oldtrap" ]]; then eval "$oldtrap"; else trap - INT; fi
+    (( intr )) && return 130
+    return $rc
+}
+
+# One in-place ticker frame: $1 cut to the terminal width minus 1 (COLUMNS, else tput cols, else 80),
+# because a line that wraps cannot be rewound with \r and the screen fills with repeats.
+_tick() {
+    local w=${COLUMNS:-}
+    [[ "$w" =~ ^[0-9]+$ ]] || w=$(tput cols 2>/dev/null) || w=80
+    [[ "$w" =~ ^[0-9]+$ ]] && (( w > 1 )) || w=80
+    printf '\r\033[K%s' "${1:0:$((w - 1))}"
+}
+
+# 3412 -> 3,412
+_commas() { sed -E ':a;s/([0-9])([0-9]{3})($|,)/\1,\2\3/;ta' <<<"$1"; }
+
+# bytes -> "145 MB" / "1.4 GB" (1024-based, like du)
+_size_h() { awk -v b="${1:-0}" 'BEGIN{ if (b >= 1073741824) printf "%.1f GB", b/1073741824; else if (b >= 1048576) printf "%d MB", b/1048576; else if (b >= 1024) printf "%d KB", b/1024; else printf "%d B", b }'; }
+
+# 48 -> "48s", 125 -> "2m 05s", 3720 -> "1h 02m"
+_dur_h() {
+    local s=${1:-0}
+    if (( s >= 3600 )); then printf '%dh %02dm' $((s / 3600)) $((s % 3600 / 60))
+    elif (( s >= 60 )); then printf '%dm %02ds' $((s / 60)) $((s % 60))
+    else printf '%ds' "$s"; fi
+}
+
+# The one result block of a backup run. $1 rc, $2 file with the script's output (or one run's lines
+# of the backup log), $3 backup dir (<dest>/immich), $4 scope (photos|db|both), $5 size of the photo
+# library as text (omitted when unknown), $6 seconds the run took (omitted when unknown), $7 = 0 when
+# the run does not copy .env (the scheduled one), so an older one-time copy is not claimed.
+_immich_once_result() {
+    local rc=$1 res=$2 bdir=$3 scope=$4 phsize=${5:-} took=${6:-} envcopy=${7:-1} line
+    echo ""
+    if (( rc == 130 )); then
+        fail "Cancelled - the backup was stopped; a partial copy may be at $bdir/. Run it again to finish."
+        return 1
+    fi
+    if (( rc != 0 )); then
+        while IFS= read -r line; do [[ "$line" == F\|* ]] || echo "    $line"; done < "$res"
+        fail "Backup failed (see above)."
+        return 1
+    fi
+    local dump cold n bytes del what
+    ok "Backup complete - $(date +%H:%M)${took:+, took $(_dur_h "$took")}"
+    echo ""
+    echo "    Saved to  $bdir/"
+    if [[ "$scope" != db ]]; then
+        n=$(sed -n 's/^Number of \(regular \)\{0,1\}files transferred: *//p' "$res" | tail -1)
+        bytes=$(sed -n 's/^Total transferred file size: *\([0-9,]*\) bytes.*/\1/p' "$res" | tail -1)
+        del=$(sed -n 's/^Number of deleted files: *\([0-9,]*\).*/\1/p' "$res" | tail -1)
+        n=${n//,/}; del=${del//,/}
+        if [[ -z "$n" ]]; then what="copied"
+        elif (( n == 0 )); then what="already up to date (nothing new since the last backup)"
+        else what="$(_commas "$n") new photo$([[ "$n" == 1 ]] || echo s) added ($(_size_h "${bytes//,/}"))"; fi
+        if [[ -n "$del" ]] && (( del > 0 )); then
+            [[ "$n" == 0 ]] && what="nothing new"
+            what+=", $(_commas "$del") removed (gone from the library)"
+        fi
+        echo "    Photos    ${phsize:+$phsize, }$what"
+    fi
+    if [[ "$scope" != photos ]]; then
+        dump=$(sed -n 's/.*DB dump ok → //p' "$res" | tail -1)           # immich/db/immich-db-<stamp>.sql.gz
+        cold=$(grep -c "Database copied" "$res" || true)
+        if [[ -n "$dump" ]]; then
+            bytes=$(stat -c %s "$bdir/db/${dump##*/}" 2>/dev/null || true)
+            echo "    Database  ${bytes:+$(_size_h "$bytes"), }saved as ${dump##*/}"
+        elif (( cold )); then
+            echo "    Database  copied the data folder (Immich was stopped)"
+        fi
+    fi
+    [[ "$envcopy" == 1 && -f "$bdir/.env" ]] && echo "    Settings  .env copied"
+    echo ""
+    echo "    How to restore: customer guide → \"Restore Immich\""
+    return 0
 }
 
 step_adguard() {
@@ -3792,10 +4845,10 @@ step_adguard() {
         echo -e "  ${BOLD}2)${NC} Continue anyway (I'll set DNS manually per device)"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose [1/2/0]: " ts_choice
+        local ts_choice; _menu_choice ts_choice "  Choose [1/2/0]: " '[12]' || return 2
         case "$ts_choice" in
             2) info "Continuing without Tailscale — manual per-device DNS on you." ;;
-            *) info "Cancelled. Run step 8 to install Tailscale, then come back."; return 0 ;;
+            *) info "Run step 8 to install Tailscale, then come back."; return 3 ;;
         esac
         echo ""
     fi
@@ -3820,7 +4873,7 @@ step_adguard() {
         echo -e "  ${BOLD}6)${NC} ${RED}Uninstall${NC}"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose: " ag_choice
+        local ag_choice; _menu_choice ag_choice "  Choose: " '[1-6]' || return 2
         case "$ag_choice" in
             1) [[ -n "$TS_IP" ]] && _adguard_tailscale_guide "$TS_IP" || warn "Tailscale not detected." ;;
             2) _adguard_dns_upstream_guide ;;
@@ -3828,7 +4881,6 @@ step_adguard() {
             4) info "Restarting..."; _svc_power restart adguard && ok "Restarted." || fail "Restart failed." ;;
             5) sudo docker logs --tail 50 -f adguard || true ;;
             6) _adguard_uninstall ;;
-            0|*) return ;;
         esac
         return 0
     fi
@@ -3857,8 +4909,7 @@ step_adguard() {
         read -p "  Disable the stub listener and continue? [Y/n] " -n 1 -r
         echo ""
         if [[ "$REPLY" =~ ^[Nn]$ ]]; then
-            info "Cancelled. No changes made."
-            return 0
+            return 3
         fi
 
         info "Disabling systemd-resolved stub listener..."
@@ -3949,7 +5000,7 @@ ADGUARDEOF
         echo ""
         echo -e "  ${BOLD}Real rollout (all devices, at home + roaming):${NC}"
         echo -e "    1. Run ${BOLD}federver → 8${NC} to install Tailscale"
-        echo -e "    2. Re-run ${BOLD}federver → 10${NC} — this time it'll detect Tailscale"
+        echo -e "    2. Re-run ${BOLD}federver → 11${NC} — this time it'll detect Tailscale"
         echo -e "       and print the admin-console steps to route every tailnet device"
         echo -e "       through AdGuard in one shot."
         echo -e "  ${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
@@ -3962,7 +5013,8 @@ ADGUARDEOF
 }
 
 # Ask the user to literally type the service name to confirm a destructive
-# action. Blank input or a mismatch cancels. Returns 0 on match, 1 otherwise.
+# action. Blank input or a mismatch cancels. Returns 0 on match, 3 otherwise (callers
+# pass the 3 on: run_step shows "Nothing changed").
 # Uses printf for the prompt because `read -p` doesn't interpret the color
 # escape sequences, which would show up as literal \033[1m text.
 _confirm_delete() {
@@ -3971,12 +5023,11 @@ _confirm_delete() {
     printf "  Type \"${BOLD}${RED}${name}${NC}\" to confirm deletion (blank = cancel): "
     read -r reply
     if [[ -z "$reply" ]]; then
-        info "Cancelled. Nothing deleted."
-        return 1
+        return 3
     fi
     if [[ "$reply" != "$name" ]]; then
         fail "Input '${reply}' did not match '${name}'. Cancelled. Nothing deleted."
-        return 1
+        return 3
     fi
     return 0
 }
@@ -3999,10 +5050,10 @@ _adguard_uninstall() {
     echo ""
     echo -e "  ${BOLD}Kept:${NC}"
     echo -e "    ${GREEN}•${NC} /opt/adguard/ — config, filter lists, query log history"
-    echo -e "    ${GREEN}•${NC} Core privcloud services (Immich, Navidrome, etc.) untouched"
+    echo -e "    ${GREEN}•${NC} Core services (Immich, Navidrome, etc.) untouched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete adguard || return 0
+    _confirm_delete adguard || return 3
 
     local bad=0
     info "Removing adguard container..."
@@ -4137,30 +5188,241 @@ _adguard_blocklist_guide() {
     echo -e "  ${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 }
 
-# Suggest the best external-drive destination for backups: the mounted media
-# drive with the most free space that is NOT on the same filesystem as $1 (the
-# source). Echoes "<mountpoint>/privcloud-backup", or nothing if none found.
+# Suggest the best external-drive destination for backups: the really mounted
+# (per _drive_verdict: not an autofs stub) media drive with the most free space that is NOT on the same filesystem as $1 (the
+# source). Echoes the mountpoint (the backup writes <mountpoint>/immich/...), or nothing if none found.
 _pick_backup_default() {
     local src="$1" src_fs best="" best_avail=0 mp avail fs
     src_fs=$(df -P "$src" 2>/dev/null | awk 'NR==2{print $1}')
     for mp in /run/media/*/* /media/*/* /mnt/*; do
         [ -d "$mp" ] || continue
-        mountpoint -q "$mp" 2>/dev/null || continue
+        case $(_drive_verdict "$mp") in ok|empty) ;; *) continue ;; esac   # a real /dev mount, not an autofs stub
         fs=$(df -P "$mp" 2>/dev/null | awk 'NR==2{print $1}')
         [ -n "$fs" ] && [ "$fs" != "$src_fs" ] || continue
         avail=$(df -P "$mp" 2>/dev/null | awk 'NR==2{print $4}')
         if [ "${avail:-0}" -gt "$best_avail" ]; then best_avail=$avail; best="$mp"; fi
     done
-    [ -n "$best" ] && echo "$best/privcloud-backup"
+    [ -n "$best" ] && echo "$best"
     # Always succeed: a "no external drive" result is empty output, not a
     # failure. Under `set -e` a non-zero return here would abort the caller's
     # `default_dir=$(_pick_backup_default …)` before the fallback runs.
     return 0
 }
 
-# Echo BACKUP_DIR from the installed backup script, or nothing if not set up.
+# ── The one Immich backup ────────────────────────────────────────────────────
+# One generated script (/usr/local/bin/immich-backup.sh) is BOTH the scheduled
+# backup (no flags: append-only, retention, logged) and the one-time backup
+# (--once --dest D --scope photos|db|both [--mirror]). Layout, excludes and the
+# mirror source guard live in that one place. Every Set up regenerates it
+# (_immich_backup_script); nothing is patched in place. It reads UPLOAD_LOCATION
+# from the repo .env at every run, so moving the photos needs no re-Set-up; only
+# the destination, the retention and the repo path are kept in /etc/immich-backup.conf.
+_IMMICH_BACKUP_BIN=/usr/local/bin/immich-backup.sh
+_IMMICH_BACKUP_CONF=/etc/immich-backup.conf
+_IMMICH_BACKUP_LOG=/var/log/immich-backup.log
+_IMMICH_UNIT_DIR=/etc/systemd/system
+# Anchored to the data root (so a photo subfolder with the same name still copies): Immich's own
+# DB dumps (we dump the DB ourselves) and the caches Immich rebuilds after a restore.
+_IMMICH_EXCLUDES=(/backups/ /thumbs/ /encoded-video/)
+
+# The one pattern for "a root cron line that runs the old Immich backup", matched by what
+# the line RUNS (script / db dump / log), so a generically named line still counts.
+_IMMICH_CRON_PAT='immich-backup\.sh|immich-db|immich-backup\.log'
+
+# Print the active (non-comment) root cron lines matching _IMMICH_CRON_PAT. rc 1 = root's
+# crontab could not be read: callers say "unknown", never "none". $1 = n: never prompt for a
+# sudo password (Status). Set up, Status and Remove all read through here.
+_immich_cron_lines() {
+    local cur
+    cur=$(_CRON_SUDO_FLAGS=${1:+-n} _cron_get root) || return 1
+    printf '%s\n' "$cur" | grep -vE '^[[:space:]]*#' | grep -E "$_IMMICH_CRON_PAT" || true
+}
+
+# Print the config file the script reads: KEY=VALUE, one per line, values as _env_quote
+# writes them (verbatim unless a path needs quotes), so any path round-trips through
+# _env_get. $1 repo dir, $2 backup dir, $3 retention days.
+_immich_backup_conf() {
+    printf '# Managed by setup.sh (federver -> 9 -> Backup - Scheduled -> Set up); read by %s at each run.\n' "$_IMMICH_BACKUP_BIN"
+    printf 'REPO_DIR=%s\nBACKUP_DIR=%s\nRETENTION_DAYS=%s\n' "$(_env_quote "$1")" "$(_env_quote "$2")" "$3"
+}
+
+# Print the backup script (stdout). $1 = config file path, $2 = log file path (both baked with
+# %q; every other value is read at run time). The drive check and the .env reader are the
+# same functions setup.sh uses, shipped with declare -f.
+_immich_backup_script() {
+    printf '#!/bin/bash\n# Format: 2\nCONF=%q\nLOG=%q\n' "$1" "$2"
+    declare -p _DRIVE_ROOTS
+    printf 'EXCLUDES=(%s)\n' "$(printf '%q ' "${_IMMICH_EXCLUDES[@]}")"
+    declare -f _drive_verdict _existing_ancestor _dest_drive_verdict _env_get
+    cat <<'BACKUPEOF'
+# Full Immich backup: database (online pg_dump) + photo originals (live rsync).
+# Neither step stops the stack: pg_dumpall is transactionally consistent and
+# UPLOAD_LOCATION holds write-once originals, so both are safe while Immich runs.
+# Managed by setup.sh (federver -> 9 -> Backup - Scheduled -> Set up); regenerated by every Set up.
+#   immich-backup.sh                                  scheduled run: append-only, retention, logged
+#   immich-backup.sh --once --dest DIR --scope photos|db|both [--mirror]
+#                                                     one-time run to DIR, output on the terminal
+set -o pipefail   # a failed pg_dumpall must not hide behind gzip's exit status
+
+once=0 dest="" scope=both mirror=0
+usage() { echo "usage: $0 [--once --dest DIR [--scope photos|db|both] [--mirror]]" >&2; exit 64; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --once)   once=1 ;;
+        --dest)   [ $# -ge 2 ] || usage; dest=$2; shift ;;
+        --scope)  [ $# -ge 2 ] || usage; scope=$2; shift ;;
+        --mirror) mirror=1 ;;
+        *)        usage ;;
+    esac
+    shift
+done
+case "$scope" in photos|db|both) ;; *) usage ;; esac
+if [ "$once" = 0 ] && { [ -n "$dest" ] || [ "$mirror" = 1 ] || [ "$scope" != both ]; }; then usage; fi
+if [ "$once" = 1 ] && [ -z "$dest" ]; then usage; fi
+[ "$once" = 1 ] || exec >>"$LOG" 2>&1
+
+rc=0
+finish() {   # the final line is parsed by the status screen: keep the exact "Backup complete" phrase
+    if [ "$rc" -eq 0 ]; then echo "$(date): Backup complete → $BACKUP_DIR"; exit 0; fi
+    if [ "$once" = 1 ]; then echo "$(date): Backup FAILED (exit $rc)"
+    else echo "$(date): Backup FAILED (exit $rc) — systemd will retry"; fi
+    exit "$rc"
+}
+BACKUP_DIR=$dest
+if [ ! -r "$CONF" ]; then
+    echo "$(date): config $CONF missing - run Set up again"; rc=1; finish
+fi
+REPO_DIR=$(_env_get REPO_DIR "$CONF")
+UPLOAD_LOCATION=$(_env_get UPLOAD_LOCATION "$REPO_DIR/.env")
+if [ "$once" = 0 ]; then
+    BACKUP_DIR=$(_env_get BACKUP_DIR "$CONF")
+    RETENTION_DAYS=$(_env_get RETENTION_DAYS "$CONF")
+    case "$RETENTION_DAYS" in ''|*[!0-9]*) echo "$(date): bad RETENTION_DAYS in $CONF"; rc=1; finish ;; esac
+fi
+# Never write a photo library onto the system disk because the drive is unplugged.
+if [ -n "$BACKUP_DIR" ]; then
+    v=$(_dest_drive_verdict "$BACKUP_DIR")
+    if [ "$v" != ok ]; then
+        echo "$(date): Backup SKIPPED - destination $BACKUP_DIR is not on a mounted drive ($v), nothing written"
+        rc=5; finish
+    fi
+fi
+if [ -z "$BACKUP_DIR" ] || { [ "$once" = 1 ] && [ ! -d "$BACKUP_DIR" ]; }; then
+    echo "$(date): backup destination missing ($BACKUP_DIR)"; rc=1; finish
+fi
+
+# A mirror deletes at the destination what is gone from the source: refuse before doing
+# anything when the source is empty, missing or on a drive that is not mounted.
+if [ "$mirror" = 1 ] && [ "$scope" != db ]; then
+    v=$(_drive_verdict "$UPLOAD_LOCATION")
+    if [ "$v" != ok ]; then
+        echo "$(date): Mirror refused: source ${UPLOAD_LOCATION:-<unset>} is $v - nothing was copied or deleted"
+        rc=3; finish
+    fi
+fi
+
+TIMESTAMP=$(date +%Y%m%d-%H%M)
+# Everything lives under BACKUP_DIR/immich so the destination can hold other
+# backups too: db dumps in immich/db, the photo copy in immich/photos.
+DB_DIR="$BACKUP_DIR/immich/db"
+PHOTOS_DIR="$BACKUP_DIR/immich/photos"
+[ "$scope" = photos ] || mkdir -p "$DB_DIR"
+[ "$scope" = db ] || mkdir -p "$PHOTOS_DIR"
+
+# 1) Database: logical dump, online-consistent, no downtime. Dumps stay in
+# immich/db as immich-db-*.sql.gz (owner-only) and rotate by retention (scheduled runs).
+db_online() {
+    local dump="$DB_DIR/immich-db-$TIMESTAMP.sql.gz"
+    if docker exec immich_postgres pg_dumpall -U postgres | gzip > "$dump"; then
+        chmod 600 "$dump"
+        [ "$once" = 1 ] || find "$DB_DIR" -name "immich-db-*.sql.gz" -mtime +"$RETENTION_DAYS" -delete
+        echo "$(date): DB dump ok → immich/db/immich-db-$TIMESTAMP.sql.gz"
+    else
+        rc=$?
+        rm -f "$dump"   # no partial/empty dump that looks valid
+        echo "$(date): DB dump FAILED (exit $rc)"
+    fi
+}
+# One-time only, stack down: copy the data dir (safe while Postgres is stopped).
+db_cold() {
+    local data
+    data=$(_env_get DB_DATA_LOCATION "$REPO_DIR/.env")
+    echo "$(date): Immich is stopped - copying the database files directly"
+    if docker compose -f "$REPO_DIR/docker-compose.yml" --env-file "$REPO_DIR/.env" ps --quiet 2>/dev/null | grep -q .; then
+        echo "$(date): Some containers are still running - cannot safely cold-copy the database"; rc=1; return
+    fi
+    if [ -z "$data" ] || [ ! -d "$data" ]; then echo "$(date): DB_DATA_LOCATION missing ($data) - database skipped"; rc=1; return; fi
+    if ! rsync -a --info=progress2 "$data/" "$DB_DIR/postgres/"; then
+        rc=$?; echo "$(date): Database copy FAILED (exit $rc)"; return
+    fi
+    if [ -z "$(ls -A "$DB_DIR/postgres" 2>/dev/null)" ]; then echo "$(date): Database backup appears empty"; rc=1; return; fi
+    # readable without root (the files belong to the container user)
+    [ -z "$SUDO_UID" ] || chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$DB_DIR/postgres"
+    chmod -R u+rw "$DB_DIR/postgres"
+    echo "$(date): Database copied → immich/db/postgres/"
+}
+if [ "$scope" != photos ]; then
+    [ "$once" = 0 ] || echo "$(date): Dumping database…"
+    if [ "$once" = 1 ] && ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx immich_postgres; then db_cold
+    else db_online; fi
+fi
+
+# 2) Photos: live rsync of originals into immich/photos. Append only unless a one-time
+# --mirror got past the source guard above: an unattended job must never propagate a deletion.
+if [ "$scope" != db ]; then
+    if [ -n "$UPLOAD_LOCATION" ] && [ -d "$UPLOAD_LOCATION" ]; then
+        if command -v rsync >/dev/null 2>&1; then
+            [ "$once" = 0 ] || echo "$(date): Syncing photos…"
+            args=(-a)
+            for e in "${EXCLUDES[@]}"; do args+=(--exclude="$e"); done
+            [ "$once" = 0 ] || args+=(--stats --out-format='F|%l|%n')   # the screen reads the totals and the live count from it
+            [ "$mirror" = 0 ] || args+=(--delete)
+            if rsync "${args[@]}" "$UPLOAD_LOCATION/" "$PHOTOS_DIR/"; then
+                echo "$(date): Photos synced → $PHOTOS_DIR/"
+            else
+                rc=$?
+                echo "$(date): Photos rsync FAILED (exit $rc)"
+            fi
+        else
+            echo "$(date): rsync not found — photos skipped"; rc=1
+        fi
+    else
+        echo "$(date): UPLOAD_LOCATION missing ($UPLOAD_LOCATION) — photos skipped"; rc=1
+    fi
+fi
+
+# One-time: keep the config beside the backup so a restore knows the DB password (owner-only).
+if [ "$once" = 1 ] && [ "$rc" -eq 0 ] && cp "$REPO_DIR/.env" "$BACKUP_DIR/immich/.env" 2>/dev/null; then
+    chmod 600 "$BACKUP_DIR/immich/.env"
+fi
+finish
+BACKUPEOF
+}
+
+# 0 = the installed script is not what the generator produces now (or the config file is
+# missing): it still runs, but Set up must run again to refresh it. Compares the text with the
+# generator run on Set up's own arguments, so any generator change shows as outdated. An
+# unreadable script cannot be compared: fall back to the "# Format: 2" marker.
+_immich_backup_outdated() {
+    [[ -e "$_IMMICH_BACKUP_BIN" ]] || return 1
+    [[ -r "$_IMMICH_BACKUP_CONF" ]] || return 0
+    if [[ -r "$_IMMICH_BACKUP_BIN" ]]; then
+        cmp -s "$_IMMICH_BACKUP_BIN" <(_immich_backup_script "$_IMMICH_BACKUP_CONF" "$_IMMICH_BACKUP_LOG") && return 1
+        return 0
+    fi
+    grep -q '^# Format: 2$' "$_IMMICH_BACKUP_BIN" 2>/dev/null && return 1
+    return 0
+}
+
+# Echo the destination of the installed schedule, or nothing if not set up. An outdated
+# install (before the config file) still has it baked into the script: read it from there so
+# Set up keeps offering the same destination.
 _configured_backup_dir() {
-    sed -n 's/^BACKUP_DIR="\(.*\)"$/\1/p' /usr/local/bin/immich-backup.sh 2>/dev/null | head -1 | grep -v '^__BACKUP_DIR__$' || true
+    local d
+    d=$(_env_get BACKUP_DIR "$_IMMICH_BACKUP_CONF")
+    [[ -n "$d" ]] || d=$(sed -n 's/^BACKUP_DIR="\(.*\)"$/\1/p' "$_IMMICH_BACKUP_BIN" 2>/dev/null | head -1 | grep -v '^__BACKUP_DIR__$') || true
+    [[ -z "$d" ]] || echo "$d"
+    return 0
 }
 
 step_immich_backup() {
@@ -4183,25 +5445,31 @@ step_immich_backup() {
     # repoint the job at a fresh (empty) folder.
     default_dir=$(_configured_backup_dir)
     [ -n "$default_dir" ] || default_dir=$(_pick_backup_default "$src_dir")
-    default_dir=${default_dir:-$(realpath -m "${DB_DATA_LOCATION:-/home/$USER/data/immich/postgres}/../backups")}
+    default_dir=${default_dir:-$(realpath -m "${DB_DATA_LOCATION:-$(_data_defaults DB_DATA_LOCATION)}/../backups")}
 
-    read -p "  Backup destination [${default_dir}, q=back]: " BACKUP_DIR
-    [[ "$BACKUP_DIR" == "q" ]] && return 2
+    # The current schedule, read the same way Status does (systemctl cat, not show -p OnCalendar).
+    local cur_oncal cur_dest
+    cur_oncal=$(systemctl cat immich-backup.timer 2>/dev/null | sed -n 's/^OnCalendar=//p' | head -1)
+    cur_dest=$(_configured_backup_dir)
+    [[ -n "$cur_oncal" ]] && echo "  Current schedule: $(_sched_text "$cur_oncal")${cur_dest:+ -> $cur_dest}"
+    local keep_hint="Enter = "; [[ -n "$cur_dest" ]] && keep_hint="Enter keeps it: "
+    read -rp "  Backup destination (${keep_hint}${default_dir}, q = back): " BACKUP_DIR   # -r: a backslash in a path is kept
+    [[ "$BACKUP_DIR" == "q" ]] && return 3
     BACKUP_DIR="${BACKUP_DIR:-$default_dir}"
     BACKUP_DIR=$(realpath -m "$BACKUP_DIR")
-    sudo mkdir -p "$BACKUP_DIR"
+    [[ "$BACKUP_DIR" != *$'\n'* ]] || { fail "A destination cannot contain a line break."; return 1; }
 
     # A backup on the same disk as the photos dies with that disk. Warn loudly.
     if [ -n "$src_dir" ] && [ -e "$src_dir" ]; then
         local src_fs dst_fs
         src_fs=$(df -P "$src_dir" 2>/dev/null | awk 'NR==2{print $1}')
-        dst_fs=$(df -P "$BACKUP_DIR" 2>/dev/null | awk 'NR==2{print $1}')
+        dst_fs=$(df -P "$(_existing_ancestor "$BACKUP_DIR")" 2>/dev/null | awk 'NR==2{print $1}')
         if [ -n "$src_fs" ] && [ "$src_fs" == "$dst_fs" ]; then
             warn "Destination is on the SAME drive as your photos ($src_fs)."
             warn "A disk failure would lose the originals AND the backup."
             warn "An external/USB drive is strongly advised."
             local ok_same; read -p "  Continue anyway? [y/N]: " ok_same
-            [[ "$ok_same" =~ ^[Yy]$ ]] || return 2
+            [[ "$ok_same" =~ ^[Yy]$ ]] || return 3
         fi
     fi
 
@@ -4212,9 +5480,19 @@ step_immich_backup() {
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
     local cadence oncal retention_days
-    read -p "  Choice [0-2]: " cadence
+    while :; do
+        if [[ -n "$cur_oncal" ]]; then
+            read -p "  Choice [0-2] (Enter keeps the current: $(_sched_text "$cur_oncal")): " cadence || cadence=0
+            [[ -z "$cadence" ]] && cadence=keep
+        else
+            read -p "  Choice [0-2]: " cadence || cadence=0
+        fi
+        [[ "$cadence" =~ ^(0|1|2|keep|)$ ]] && break
+        fail "Invalid choice."
+    done
     case $cadence in
-        0|"") return 2 ;;
+        0|"") return 3 ;;
+        keep) oncal="$cur_oncal"; [[ "$cur_oncal" == "*-*-* "* ]] && retention_days=7 || retention_days=21 ;;
         1) oncal="*-*-* 03:00:00"; retention_days=7 ;;
         2)
             echo ""
@@ -4222,103 +5500,69 @@ step_immich_backup() {
             echo -e "    ${BOLD}1)${NC} Sunday  ${BOLD}2)${NC} Monday  ${BOLD}3)${NC} Saturday"
             echo -e "    ${BOLD}0)${NC} Back"
             echo ""
-            local day; read -p "  Choice [0-3]: " day
+            local day cur_day=""
+            case "$cur_oncal" in Sun\ *) cur_day=1 ;; Mon\ *) cur_day=2 ;; Sat\ *) cur_day=3 ;; esac
+            while :; do
+                if [[ -n "$cur_day" ]]; then
+                    read -p "  Choice [0-3] (Enter keeps the current: $(_sched_text "$cur_oncal")): " day || day=0
+                    day="${day:-$cur_day}"
+                else
+                    read -p "  Choice [0-3]: " day || day=0
+                fi
+                [[ "$day" =~ ^[0-3]?$ ]] && break
+                fail "Invalid choice."
+            done
             case $day in
-                0|"") return 2 ;;
+                0|"") return 3 ;;
                 1) oncal="Sun *-*-* 03:00:00" ;;
                 2) oncal="Mon *-*-* 03:00:00" ;;
                 3) oncal="Sat *-*-* 03:00:00" ;;
-                *) fail "Invalid choice."; return 1 ;;
             esac
             retention_days=21   # 3 weeks of weekly dumps
             ;;
-        *) fail "Invalid choice."; return 1 ;;
     esac
 
+    # One summary, one confirm; nothing is created or installed before it.
+    echo ""
+    echo -e "  ${BOLD}Backup schedule summary${NC}"
+    echo "    Destination: $BACKUP_DIR"
+    echo "    Schedule:    $(_sched_text "$oncal")"
+    echo "    Retention:   ${retention_days} days of DB dumps (photos: append-only copy)"
+    _confirm_yn "Set up this backup?" || return 3
+    sudo mkdir -p "$BACKUP_DIR"
+
     # Tear down the legacy step-8 cron line if it exists, so we don't double-run.
-    local cur new
-    cur=$(_cron_get root) || { fail "Could not read root's crontab - legacy cron entry not touched."; return 1; }
-    if grep -q immich-backup <<<"$cur"; then
+    local cur new cron_lines
+    cron_lines=$(_immich_cron_lines) || { fail "Could not read root's crontab - legacy cron entry not touched."; return 1; }
+    if [[ -n "$cron_lines" ]]; then
         info "Removing legacy cron entry (replaced by systemd timer)..."
-        new=$(_cron_drop "$cur" "" immich-backup)
+        cur=$(_cron_get root) || { fail "Could not read root's crontab - legacy cron entry not touched."; return 1; }
+        new=$(_cron_drop "$cur" E "$_IMMICH_CRON_PAT")
         _cron_set root "$new" || { fail "Could not update root's crontab - legacy cron entry may still be active."; return 1; }
     fi
 
-    # Install/refresh the script. Logs go to /var/log/immich-backup.log so the
-    # Last-runs table parser keeps working unchanged.
-    sudo tee /usr/local/bin/immich-backup.sh > /dev/null <<'BACKUPEOF'
-#!/bin/bash
-# Full Immich backup: database (online pg_dump) + photo originals (live rsync).
-# Neither step stops the stack — pg_dumpall is transactionally consistent and
-# UPLOAD_LOCATION holds write-once originals, so both are safe while Immich runs.
-# Managed by setup.sh (federver → Immich backup) and privcloud → backup → scheduled.
-BACKUP_DIR="__BACKUP_DIR__"
-UPLOAD_LOCATION="__UPLOAD_LOCATION__"
-RETENTION_DAYS=__RETENTION__
-LOG="/var/log/immich-backup.log"
-exec >>"$LOG" 2>&1
-
-TIMESTAMP=$(date +%Y%m%d-%H%M)
-# Everything lives under BACKUP_DIR/immich so the destination can hold other
-# backups too: db dumps in immich/db, photo mirror in immich/photos.
-DB_DIR="$BACKUP_DIR/immich/db"
-PHOTOS_DIR="$BACKUP_DIR/immich/photos"
-mkdir -p "$DB_DIR" "$PHOTOS_DIR"
-rc=0
-
-# 1) Database — logical dump, online-consistent, no downtime. Dumps stay in
-# immich/db as immich-db-*.sql.gz and rotate by retention.
-if docker exec immich_postgres pg_dumpall -U postgres | gzip > "$DB_DIR/immich-db-$TIMESTAMP.sql.gz"; then
-    find "$DB_DIR" -name "immich-db-*.sql.gz" -mtime +"$RETENTION_DAYS" -delete
-    echo "$(date): DB dump ok → immich/db/immich-db-$TIMESTAMP.sql.gz"
-else
-    rc=$?
-    rm -f "$DB_DIR/immich-db-$TIMESTAMP.sql.gz"
-    echo "$(date): DB dump FAILED (exit $rc)"
-fi
-
-# 2) Photos — live rsync of originals into immich/photos. Append only (never
-# --delete): an unattended job must not propagate an accidental deletion.
-# Excludes (anchored to the data root so they can't match a same-named photo
-# subfolder): skip Immich's own DB dumps in backups/ (we already dump the DB
-# ourselves into immich/db/ — no point mirroring a second copy) and the
-# regenerable caches thumbs/ and encoded-video/ (Immich rebuilds these after a
-# restore). This keeps the backup to the irreplaceable originals + metadata.
-if [ -n "$UPLOAD_LOCATION" ] && [ -d "$UPLOAD_LOCATION" ]; then
-    if command -v rsync >/dev/null 2>&1; then
-        if rsync -a \
-            --exclude='/backups/' \
-            --exclude='/thumbs/' \
-            --exclude='/encoded-video/' \
-            "$UPLOAD_LOCATION/" "$PHOTOS_DIR/"; then
-            echo "$(date): Photos synced → $PHOTOS_DIR/"
-        else
-            rc=$?
-            echo "$(date): Photos rsync FAILED (exit $rc)"
-        fi
-    else
-        echo "$(date): rsync not found — photos skipped"; rc=1
+    # Generate the script and its config, check the script parses, then install both
+    # (root:root; the config first, so a script that reads it never runs without it).
+    # Nothing is patched in place: every Set up regenerates the whole script. The
+    # config is mode 644: paths and a retention number, no secrets, and Status reads
+    # the destination from it without sudo.
+    local tmp conf_tmp
+    tmp=$(mktemp) && conf_tmp=$(mktemp) || { rm -f "$tmp"; fail "Could not create a temp file - backup NOT installed."; return 1; }
+    trap "rm -f '$tmp' '$conf_tmp'; trap - RETURN" RETURN
+    _immich_backup_script "$_IMMICH_BACKUP_CONF" "$_IMMICH_BACKUP_LOG" > "$tmp"
+    _immich_backup_conf "$SCRIPT_DIR" "$BACKUP_DIR" "$retention_days" > "$conf_tmp"
+    if ! bash -n "$tmp"; then
+        fail "The generated backup script has a syntax error - nothing installed."
+        return 1
     fi
-else
-    echo "$(date): UPLOAD_LOCATION missing ($UPLOAD_LOCATION) — photos skipped"; rc=1
-fi
-
-# Final line is parsed by the status screen — keep the exact "Backup complete" phrase.
-if [ "$rc" -eq 0 ]; then
-    echo "$(date): Backup complete → $BACKUP_DIR"
-    exit 0
-else
-    echo "$(date): Backup FAILED (exit $rc) — systemd will retry"
-    exit "$rc"
-fi
-BACKUPEOF
-    sudo sed -i "s|__BACKUP_DIR__|$BACKUP_DIR|g; s|__UPLOAD_LOCATION__|$UPLOAD_LOCATION|g; s|__RETENTION__|$retention_days|g" /usr/local/bin/immich-backup.sh
-    sudo chmod +x /usr/local/bin/immich-backup.sh
+    sudo install -o root -g root -m 644 "$conf_tmp" "$_IMMICH_BACKUP_CONF" \
+        && sudo install -o root -g root -m 755 "$tmp" "$_IMMICH_BACKUP_BIN" \
+        || { fail "Could not install $_IMMICH_BACKUP_BIN - backup NOT set up."; return 1; }
 
     # systemd unit: Type=oneshot with Restart=on-failure gives us 3 retries
     # ~30 min apart. Persistent=true on the timer catches up missed runs after
     # a server-off window — the key gain over cron.
-    sudo tee /etc/systemd/system/immich-backup.service > /dev/null <<'UNITEOF'
+    sudo tee "$_IMMICH_UNIT_DIR/immich-backup.service" > /dev/null <<UNITEOF
 [Unit]
 Description=Immich Postgres backup
 Wants=docker.service
@@ -4326,14 +5570,14 @@ After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/immich-backup.sh
+ExecStart=$_IMMICH_BACKUP_BIN
 Restart=on-failure
 RestartSec=30min
 StartLimitBurst=3
 StartLimitIntervalSec=3h
 UNITEOF
 
-    sudo tee /etc/systemd/system/immich-backup.timer > /dev/null <<TIMEREOF
+    sudo tee "$_IMMICH_UNIT_DIR/immich-backup.timer" > /dev/null <<TIMEREOF
 [Unit]
 Description=Immich Postgres backup schedule
 
@@ -4351,12 +5595,12 @@ TIMEREOF
 
     echo ""
     ok "Immich backup configured (systemd timer):"
-    echo -e "    Schedule:    ${BOLD}${oncal}${NC}"
+    echo -e "    Schedule:    ${BOLD}$(_sched_text "$oncal")${NC}"
     echo -e "    Destination: ${BOLD}$BACKUP_DIR${NC}"
     echo -e "    Includes:    ${BOLD}database + photos${NC} ${DIM}(no downtime)${NC}"
     echo -e "      • DB dumps → ${DIM}$BACKUP_DIR/immich/db/immich-db-*.sql.gz${NC}"
     echo -e "      • Photos   → ${DIM}$BACKUP_DIR/immich/photos/${NC} ${DIM}(rsync, append-only)${NC}"
-    echo -e "    Retention:   ${BOLD}${retention_days} days${NC} ${DIM}(DB dumps; photos kept as a live mirror)${NC}"
+    echo -e "    Retention:   ${BOLD}${retention_days} days${NC} ${DIM}(DB dumps; photos: append-only copy, never pruned)${NC}"
     echo -e "    Persistent:  ${BOLD}yes${NC} ${DIM}(catches up missed runs)${NC}"
     echo -e "    On failure:  ${BOLD}3 retries 30min apart${NC}"
     echo ""
@@ -4364,44 +5608,101 @@ TIMEREOF
     # catches up a tick missed while the box was off — it never triggers an
     # initial run). So offer to run once now: confirms it works and seeds the
     # first backup instead of waiting up to a week.
-    local run_now; read -p "  Run the first backup now to verify it works? [Y/n]: " run_now
-    if [[ ! "$run_now" =~ ^[Nn] ]]; then
-        _immich_backup_run || true   # a start failure must not skip the hints below
+    local brc=0
+    if _confirm_yn "Run the first backup now to verify it works?"; then
+        _immich_backup_run --yes --wait || brc=1   # record the failure but still print the hints below, then return it
     fi
 
     echo ""
-    info "Manage it anytime:  privcloud → 9  (Scheduled - Status / Run now / Remove)"
-    info "View log:           tail /var/log/immich-backup.log"
+    info "Manage it anytime:  federver → 9  (Backup - Scheduled → Status / Run now / Remove)"
+    info "View log:           tail $_IMMICH_BACKUP_LOG"
+    if (( brc )); then
+        warn "First backup failed - the schedule is installed anyway and runs at its next tick. Retry: federver → 9 → 10 (Run now); $_IMMICH_BACKUP_LOG has the details."
+    fi
+    return $brc
 }
 
 # Start the scheduled backup now, detached under systemd so it keeps running
 # even if the SSH session closes. Shows a few log lines for confidence.
-_immich_backup_run() {
-    if [ ! -x /usr/local/bin/immich-backup.sh ]; then
+_immich_backup_run() { # [--yes] [--wait]  (--yes: the caller just asked; --wait: show the result, see _immich_backup_wait)
+    if [ ! -x "$_IMMICH_BACKUP_BIN" ]; then
         warn "No scheduled Immich backup is configured yet."
-        info "Set one up first: privcloud → 9 → 2  (or federver → 14 → 6)."
+        info "Set one up first: federver → 9 → Backup - Scheduled → Set up  (or federver → 16 → 5)."
         return 0
+    fi
+    local last_run
+    last_run=$(grep -E 'Backup (complete|FAILED)' "$_IMMICH_BACKUP_LOG" 2>/dev/null | tail -1)
+    if [[ "${1:-}" != --yes ]]; then
+        echo -e "  ${BOLD}Run the scheduled backup now${NC}"
+        echo "    Destination: $(_configured_backup_dir)"
+        echo "    Last run:    ${last_run:-none logged yet}"
+        _confirm_yn "Start it now?" || return 3
     fi
     if ! sudo -v; then
         fail "Need sudo to start the backup — nothing was started."
         return 1
     fi
     info "Starting backup (runs under systemd — continues even if you disconnect)..."
+    local n0=0
+    [[ -f "$_IMMICH_BACKUP_LOG" ]] && n0=$(wc -l < "$_IMMICH_BACKUP_LOG")   # this run's lines are the ones after these
     sudo systemctl start --no-block immich-backup.service || { fail "Could not start the backup service."; return 1; }
+    if [[ "${2:-}" == --wait ]]; then _immich_backup_wait "$n0"; return; fi
     sleep 3
     echo ""
     info "Recent log (it keeps running in the background):"
-    if [ -s /var/log/immich-backup.log ]; then
-        tail -n 6 /var/log/immich-backup.log 2>/dev/null | sed 's/^/    /'
+    if [ -s "$_IMMICH_BACKUP_LOG" ]; then
+        tail -n 6 "$_IMMICH_BACKUP_LOG" 2>/dev/null | sed 's/^/    /'
     else
         echo "    (starting…)"
     fi
     echo ""
-    info "Watch live:  tail -f /var/log/immich-backup.log"
+    info "Watch live:  tail -f $_IMMICH_BACKUP_LOG"
+}
+
+# Waits for the backup service _immich_backup_run just started and shows its result in the same
+# block as a one-time backup, built from the lines this run added to the log ($1 = the log's line
+# count before the start). On a terminal a ticker shows the elapsed time; the service polls are
+# readable without sudo. Gives up after $2 seconds (default 2 h); Ctrl-C stops only the waiting.
+_immich_backup_wait() {
+    local n0=$1 max=${2:-7200} t0=$SECONDS el=0 intr=0 seen=0 st final="" res oldtrap rc=0 dest
+    res=$(mktemp) || { fail "Could not create a temp file - the backup keeps running in the background."; return 1; }
+    oldtrap=$(trap -p INT)
+    trap 'intr=1' INT
+    [[ -t 1 ]] || echo "  Running the first backup…"
+    info "Ctrl-C stops only the waiting - the backup keeps running."
+    while :; do
+        el=$((SECONDS - t0))
+        st=$(systemctl show immich-backup.service -p ActiveState 2>/dev/null || true)   # state BEFORE the log: "stopped" then always comes with a log read taken after it stopped
+        tail -n +$((n0 + 1)) "$_IMMICH_BACKUP_LOG" 2>/dev/null > "$res" || true
+        final=$(grep -E 'Backup (complete|FAILED)' "$res" | tail -1 || true)
+        [[ -n "$final" ]] && break
+        if [[ "$st" == *ActiveState=activating* || "$st" == *ActiveState=active* ]]; then seen=1
+        elif (( seen || el > 10 )); then break; fi   # stopped without a result line (a start that never ran also lands here)
+        (( intr )) && break
+        (( el >= max )) && break
+        [[ -t 1 ]] && _tick "$(printf '  Running the first backup… %dm %02ds' $((el / 60)) $((el % 60)))"
+        sleep 1
+    done
+    [[ -t 1 ]] && printf '\r\033[K'
+    if [[ -n "$oldtrap" ]]; then eval "$oldtrap"; else trap - INT; fi
+    if [[ -n "$final" ]]; then
+        dest=$(_configured_backup_dir)
+        [[ "$final" == *"Backup complete"* ]] || rc=1
+        _immich_once_result "$rc" "$res" "${dest:-?}/immich" both "" "$el" 0 || true
+    elif (( intr )); then
+        echo ""; info "Stopped waiting - the backup keeps running in the background. Result: federver → 9 → 9"
+    elif (( el >= max )); then
+        echo ""; warn "Still running in the background - check federver → 9 → 9"
+    else
+        echo ""; fail "The backup service stopped without a result. Log: $_IMMICH_BACKUP_LOG"
+        rm -f "$res"; return 1
+    fi
+    rm -f "$res"
+    return $rc
 }
 
 # Immich-backup-only status (Option C): report just THIS backup's schedule and
-# recent runs, then point to federver → 14 → 1 for the full server job list —
+# recent runs, then point to federver → 16 → 1 for the full server job list —
 # no dumping of unrelated cron jobs here. The backup can be scheduled two ways,
 # detected by BEHAVIOUR (what the job runs) not by a fixed name:
 #   • systemd timer  immich-backup.timer   (federver-managed, the modern path)
@@ -4424,23 +5725,18 @@ _immich_backup_status() {
         # matched by what they DO (script / db dump / log) so a generically
         # named line still registers. ALL matches are kept (there may be more
         # than one). sudo -n: never prompt, skip if locked.
-        local cronall
-        if cronall=$(sudo -n crontab -l 2>/dev/null); then
-            cron_checked=1
-            cron_matches=$(printf '%s\n' "$cronall" | grep -vE '^[[:space:]]*#' \
-                | grep -E 'immich-backup\.sh|immich-db|immich-backup\.log')
-        fi
+        if cron_matches=$(_immich_cron_lines n); then cron_checked=1; fi
         [ -n "$cron_matches" ] && mechanism="cron"
     fi
 
     # When did a backup last actually run, per the log? Drives the "last run"
     # line for cron and the "was running, now OFF" warning.
     local last_log_run=""
-    if [ -s /var/log/immich-backup.log ]; then
-        last_log_run=$(grep -E 'Backup (complete|FAILED)' /var/log/immich-backup.log 2>/dev/null | tail -1 | sed 's/: Backup.*//')
+    if [ -s "$_IMMICH_BACKUP_LOG" ]; then
+        last_log_run=$(grep -E 'Backup (complete|FAILED)' "$_IMMICH_BACKUP_LOG" 2>/dev/null | tail -1 | sed 's/: Backup.*//')
     fi
 
-    # Same table styling as federver → 14 → 1 (_sync_show_status): one BLUE rule,
+    # Same table styling as federver → 16 → 1 (_sync_show_status): one BLUE rule,
     # a BOLD header, and the identical %-20s %-18s %-16s %-10s %s column widths —
     # so this Immich-only view reads as the same "clean status" the fleet view does.
     local RULE="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -4454,17 +5750,17 @@ _immich_backup_status() {
     if [ "$mechanism" = "timer" ]; then
         # Next-run + enabled state ride in the Note column (the fleet table has no
         # dedicated columns for them) so the detail isn't lost to the table format.
-        local note="next: ${next:-unknown}"
+        local note="next: $([[ -n "$next" ]] && _when_short "$next" || echo unknown)"
         [ "$enabled" = "enabled" ] || note="DISABLED — ${note}"
-        printf "  %-20s %-18s %-16s %-10s %s\n" "immich-backup" "${oncal:-unknown}" "systemd" "backup" "$note"
+        _immich_backup_outdated && note="outdated - run Set up again; ${note}"
+        printf "  %-20s %-18s %-16s %-10s %s\n" "immich-backup" "$([[ -n "$oncal" ]] && _sched_text "$oncal" || echo unknown)" "timer" "backup" "$note"
     elif [ "$mechanism" = "cron" ]; then
         # One row per matching cron line; human schedule in When, raw spec in Schedule.
         printf '%s\n' "$cron_matches" | while IFS= read -r l; do
             [ -z "$l" ] && continue
             local spec when
             spec=$(echo "$l" | awk '{print $1,$2,$3,$4,$5}')
-            when=$(_cron_to_english "$spec" 2>/dev/null || echo "$spec")
-            printf "  %-20s %-18s %-16s %-10s %s\n" "immich-backup" "$spec" "$when" "backup" "(legacy cron)"
+            printf "  %-20s %-18s %-16s %-10s %s\n" "immich-backup" "$(_sched_text "$spec")" "cron" "backup" "(legacy cron)"
         done
     elif [ "$cron_checked" -eq 1 ]; then
         # No timer, root cron readable, no Immich line → genuinely off.
@@ -4476,7 +5772,7 @@ _immich_backup_status() {
     else
         # Couldn't read root cron without a password — never assert "off" on data
         # we couldn't see.
-        printf "  %-20s %-18s %-16s %-10s ${DIM}%s${NC}\n" "immich-backup" "?" "?" "backup" "root cron unreadable (needs sudo)"
+        printf "  %-20s %-18s %-16s %-10s ${DIM}%s${NC}\n" "immich-backup" "?" "unknown" "backup" "root cron unreadable (needs sudo)"
     fi
 
     # Last runs — same table as the fleet view, but one row PER run (newest last,
@@ -4486,9 +5782,10 @@ _immich_backup_status() {
     echo -e "  ${BLUE}${RULE}${NC}"
     printf "  ${BOLD}%-20s %-20s %s${NC}\n" "Name" "Last run" "Status"
     echo -e "  ${BLUE}${RULE}${NC}"
-    if [ -s /var/log/immich-backup.log ] && grep -qE 'Backup (complete|FAILED)' /var/log/immich-backup.log 2>/dev/null; then
-        grep -E 'Backup (complete|FAILED)' /var/log/immich-backup.log | tail -n 8 | while IFS= read -r line; do
-            local when=${line%%: Backup*} status
+    if [ -s "$_IMMICH_BACKUP_LOG" ] && grep -qE 'Backup (complete|FAILED)' "$_IMMICH_BACKUP_LOG" 2>/dev/null; then
+        grep -E 'Backup (complete|FAILED)' "$_IMMICH_BACKUP_LOG" | tail -n 8 | while IFS= read -r line; do
+            local when status
+            when=$(_when_short "${line%%: Backup*}")
             if [[ "$line" == *"Backup complete"* ]]; then
                 status="${GREEN}✓ ok${NC}"
             else
@@ -4501,22 +5798,31 @@ _immich_backup_status() {
         printf "  %-20s %-20s ${DIM}%s${NC}\n" "immich-backup" "never" "—"
     fi
 
+    # A refused destination is logged as SKIPPED just before its FAILED line: say why.
+    local skip_line
+    skip_line=$(grep -E 'Backup (SKIPPED|complete|FAILED)' "$_IMMICH_BACKUP_LOG" 2>/dev/null | tail -n 2)
+    if [[ "$skip_line" == *"Backup SKIPPED"*$'\n'*"Backup FAILED"* ]]; then
+        skip_line=${skip_line%%$'\n'*}
+        echo ""
+        echo -e "  ${RED}Last run: Backup${skip_line#*: Backup}${NC}"
+    fi
+
     # For the "off"/"unreadable" states, keep the actionable guidance the table
     # rows can't carry — but below the tables so the clean layout stays intact.
     if [ "$mechanism" != "timer" ] && [ "$mechanism" != "cron" ]; then
         echo ""
         if [ "$cron_checked" -eq 1 ]; then
-            info "Re-enable:  Backup → Scheduled - Set up  (privcloud → 9 → 2, or federver → 14 → 6)."
+            info "Re-enable:  Backup → Scheduled → Set up  (federver → 9 → Backup - Scheduled → Set up, or federver → 16 → 5)."
         else
             info "Verify by hand:  sudo crontab -l | grep -i immich"
-            info "Set up the schedule:  Backup → Scheduled - Set up  (privcloud → 9 → 2, or federver → 14 → 6)."
+            info "Set up the schedule:  Backup → Scheduled → Set up  (federver → 9 → Backup - Scheduled → Set up, or federver → 16 → 5)."
         fi
     fi
 
     # Option C: this screen is Immich-only. The full list of everything scheduled
     # on the server lives in its own view — point there instead of duplicating it.
     echo ""
-    echo -e "  ${DIM}▸ Other scheduled jobs on this server → federver → 14 → 1${NC}"
+    echo -e "  ${DIM}▸ Other scheduled jobs on this server → federver → 16 → 1${NC}"
 }
 
 # Remove the schedule (timer + service + script). Leaves existing backup files
@@ -4528,8 +5834,8 @@ _immich_backup_remove() {
     # timer, no script) would bail here as "nothing to remove" while Status still
     # reports it scheduled, leaving a backup running that the user thinks is gone.
     local legacy_cron
-    legacy_cron=$(sudo -n crontab -l 2>/dev/null | grep -vE '^[[:space:]]*#' | grep -E 'immich-backup\.sh|immich-db|immich-backup\.log')
-    if [ ! -f /etc/systemd/system/immich-backup.timer ] && [ ! -e /usr/local/bin/immich-backup.sh ] && [ -z "$legacy_cron" ]; then
+    legacy_cron=$(_immich_cron_lines) || { fail "Could not read root's crontab (needs sudo) - nothing changed."; return 1; }
+    if [ ! -f "$_IMMICH_UNIT_DIR/immich-backup.timer" ] && [ ! -e "$_IMMICH_BACKUP_BIN" ] && [ -z "$legacy_cron" ]; then
         warn "No scheduled Immich backup to remove."
         return 0
     fi
@@ -4548,7 +5854,7 @@ _immich_backup_remove() {
         printf "    %-13s %s\n" "Timer:"   "immich-backup.timer  ${DIM}(${oncal:-unknown}${next:+, next $next})${NC}"
         printf "    %-13s %s\n" "Service:" "immich-backup.service"
     fi
-    [ -e /usr/local/bin/immich-backup.sh ] && printf "    %-13s %s\n" "Script:" "/usr/local/bin/immich-backup.sh"
+    [ -e "$_IMMICH_BACKUP_BIN" ] && printf "    %-13s %s\n" "Script:" "$_IMMICH_BACKUP_BIN"
     if [ -n "$legacy_cron" ]; then
         printf "    %-13s\n" "Legacy cron:"
         printf '%s\n' "$legacy_cron" | sed 's/^/      /'
@@ -4557,7 +5863,7 @@ _immich_backup_remove() {
     echo ""
     warn "This removes the SCHEDULE only — existing backup files are NOT deleted."
     local c; read -p "  Remove this scheduled Immich backup? [y/N]: " c
-    [[ "$c" =~ ^[Yy]$ ]] || { info "Kept."; return 2; }
+    [[ "$c" =~ ^[Yy]$ ]] || { return 3; }
 
     # Acquire sudo ONCE up front. This menu is called as `... || true`, which
     # disables `set -e` inside the function — so without this check the sudo
@@ -4569,37 +5875,37 @@ _immich_backup_remove() {
     fi
 
     sudo systemctl disable --now immich-backup.timer 2>/dev/null || true
-    sudo rm -f /etc/systemd/system/immich-backup.timer /etc/systemd/system/immich-backup.service
+    sudo rm -f "$_IMMICH_UNIT_DIR/immich-backup.timer" "$_IMMICH_UNIT_DIR/immich-backup.service"
     sudo systemctl daemon-reload 2>/dev/null || true
-    sudo rm -f /usr/local/bin/immich-backup.sh
+    sudo rm -f "$_IMMICH_BACKUP_BIN" "$_IMMICH_BACKUP_CONF"
     # Clear any legacy cron line too — match the SAME pattern detection uses (what
     # the line RUNS), not just the literal "immich-backup", so a line that runs an
     # immich-db dump is actually removed instead of detected-but-left-behind.
-    local cron_pat='immich-backup\.sh|immich-db|immich-backup\.log'
     local cur new
     cur=$(_cron_get root) || { fail "Could not read root's crontab - cron line not removed."; return 1; }
-    if grep -qE "$cron_pat" <<<"$cur"; then
-        new=$(_cron_drop "$cur" E "$cron_pat")
+    if grep -qE "$_IMMICH_CRON_PAT" <<<"$cur"; then
+        new=$(_cron_drop "$cur" E "$_IMMICH_CRON_PAT")
         _cron_set root "$new" || { fail "Could not update root's crontab - the cron line may still be active."; return 1; }
     fi
 
     # Verify it's actually gone before claiming success — timer, script, AND any
     # active (non-comment) cron line.
     local cron_left
-    cron_left=$(sudo crontab -l 2>/dev/null | grep -vE '^[[:space:]]*#' | grep -E "$cron_pat")
-    if [ -f /etc/systemd/system/immich-backup.timer ] || [ -e /usr/local/bin/immich-backup.sh ] || [ -n "$cron_left" ]; then
+    cron_left=$(_immich_cron_lines) || { fail "Removed, but could not re-read root's crontab to confirm."; return 1; }
+    if [ -f "$_IMMICH_UNIT_DIR/immich-backup.timer" ] || [ -e "$_IMMICH_BACKUP_BIN" ] || [ -n "$cron_left" ]; then
         fail "Removal did not complete — the schedule may still be active."
-        info "Check it: privcloud → 9 → 3 (Scheduled - Status)."
+        info "Check it: federver → 9 → Backup - Scheduled → Status."
         return 1
     fi
     ok "Scheduled Immich backup removed. Backup files left intact."
 }
 
-# Management submenu for the scheduled backup, used by federver → 14 → 6.
-# (privcloud's Backup menu was flattened in v0.9.13 — it calls step_immich_backup
-# / _immich_backup_status / _immich_backup_run / _immich_backup_remove directly
-# rather than going through this submenu, but drives the same single schedule.)
-# `|| true` on each action: a step returning 2 (Back) must not abort under set -e.
+# Management submenu for the scheduled backup, used by federver → 16 → 5.
+# (federver → 9 lists the same four actions flat and calls step_immich_backup /
+# _immich_backup_status / _immich_backup_run / _immich_backup_remove directly;
+# both drive the same single schedule.)
+# `|| rc=$?` on each action: a step returning non-zero must not abort under set -e; its rc is passed on
+# (1 = FAILED, 2 = Back, 3 = Nothing changed) so a failed Run now never shows DONE.
 step_immich_backup_menu() {
     echo ""
     echo -e "  ${BOLD}Scheduled Immich backup${NC}"
@@ -4613,23 +5919,22 @@ step_immich_backup_menu() {
     # → 14 → 6 redraws a fresh menu) rather than looping here and re-prompting
     # after each action. Back/invalid → 2 so the caller treats it as a clean
     # "Back" with no DONE banner.
-    local c; read -p "  Choice [0-4]: " c
+    local c rc=0; _menu_choice c "  Choice [0-4]: " '[1-4]' || return 2
     case "$c" in
-        1) step_immich_backup    || true ;;
-        2) _immich_backup_status || true ;;
-        3) _immich_backup_run    || true ;;
-        4) _immich_backup_remove || true ;;
-        0|"") return 2 ;;
-        *) fail "Invalid choice."; return 2 ;;
+        1) step_immich_backup    || rc=$? ;;
+        2) _immich_backup_status || rc=$? ;;
+        3) _immich_backup_run    || rc=$? ;;
+        4) _immich_backup_remove || rc=$? ;;
     esac
-    return 0
+    return $rc
 }
 
 # Print the disk-check script (stdout). $1 = Kuma push base URL, $2 = .env path.
 # Split from step_disk_monitor so the exact script that gets installed can be
 # dry-run (DISKCHECK_DRYRUN=1) before it is ever scheduled.
 _disk_check_script() {
-    printf '#!/bin/bash\nPUSH_URL=%q\nENV_FILE=%q\n' "$1" "$2"
+    # DRIVE_ROOTS: the same roots as _drive_verdict (this script runs standalone from cron).
+    printf '#!/bin/bash\nPUSH_URL=%q\nENV_FILE=%q\nDRIVE_ROOTS=%q\n' "$1" "$2" "$_DRIVE_ROOTS"
     cat <<'DISKEOF'
 # Exit codes: 0 healthy | 1 alert (Kuma down) | 3 healthy but the Kuma push
 # failed | 4 blind config (dry-run only: nothing checkable). Not 2: bash itself
@@ -4669,6 +5974,15 @@ fstab_mount_for() {
     printf '%s' "$best"
 }
 
+# Is $1 under a removable-drive root (so it must sit on a real /dev mount)?
+on_drive() {
+    local r
+    for r in $DRIVE_ROOTS; do
+        case "$1" in "$r"/*) return 0 ;; esac
+    done
+    return 1
+}
+
 MOUNTS=(/)
 WATCH=()
 PROBLEMS=()
@@ -4706,11 +6020,14 @@ else
             fi
             # No fstab line (udisks/automount): an EMPTY dir under a removable-drive
             # prefix is the leftover stub of an absent drive.
-            case "$p" in /mnt/*|/media/*|/run/media/*)
-                if [ -z "$(ls -A "$p" 2>/dev/null)" ]; then
-                    PROBLEMS+=("$p not mounted"); continue
-                fi ;;
-            esac
+            if on_drive "$p" && [ -z "$(ls -A "$p" 2>/dev/null)" ]; then
+                PROBLEMS+=("$p not mounted"); continue
+            fi
+        elif on_drive "$p"; then
+            # A mount point that is not a /dev device is an autofs placeholder
+            # (SOURCE systemd-1) of a drive that never mounted.
+            s=$(findmnt -n -o SOURCE -T "$p" 2>/dev/null | tail -n 1)
+            case "$s" in /dev/*) ;; *) PROBLEMS+=("$p not mounted"); continue ;; esac
         fi
         seen=false
         for m in "${MOUNTS[@]}"; do [ "$m" = "$t" ] && seen=true; done
@@ -4771,7 +6088,7 @@ DISKEOF
 _disk_check_existing_note() {
     if [ -e /usr/local/bin/disk-check.sh ]; then
         warn "A previously installed disk-check is still installed and unchanged - it may be outdated."
-        info "Re-run federver -> 14 -> 7 from the privcloud folder to replace it."
+        info "Re-run federver -> 16 -> 6 from the privcloud folder to replace it."
     else
         info "No disk-check is installed - nothing installed."
     fi
@@ -4812,8 +6129,8 @@ _disk_check_remove() {
     fi
     printf "  Type \"${BOLD}${RED}disk-check${NC}\" to confirm removal (blank = cancel): "
     read -r reply
-    if [[ -z "$reply" ]]; then info "Cancelled. Nothing removed."; return 0; fi
-    if [[ "$reply" != "disk-check" ]]; then fail "Input '${reply}' did not match 'disk-check'. Cancelled. Nothing removed."; return 0; fi
+    if [[ -z "$reply" ]]; then return 3; fi
+    if [[ "$reply" != "disk-check" ]]; then fail "Input '${reply}' did not match 'disk-check'. Cancelled. Nothing removed."; return 3; fi
     new=$(_cron_drop "$cur" "" disk-check)
     _cron_set root "$new" || { fail "Could not update root's crontab - disk-check cron NOT removed."; return 1; }
     sudo rm -f /usr/local/bin/disk-check.sh || rc=$?
@@ -4911,7 +6228,7 @@ step_disk_monitor() {
                 "") push_url="$found"; break ;;
                 p|P) break ;;
                 r|R) _disk_check_remove; return $? ;;
-                q|Q) return 2 ;;
+                q|Q) return 3 ;;
                 *) warn "Enter, p, r or q." ;;
             esac
         done
@@ -4920,8 +6237,7 @@ step_disk_monitor() {
     if [[ -z "$push_url" ]]; then
         read -p "  Paste the Push URL (q/Enter = back): " push_url
         if [[ -z "$push_url" || "$push_url" == "q" ]]; then
-            info "No changes."
-            return 2
+            return 3
         fi
     fi
 
@@ -4938,8 +6254,10 @@ step_disk_monitor() {
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     env_file="$SCRIPT_DIR/.env"
 
-    # Generate, then dry-run the exact script (as this user, no curl, no writes)
-    # and show what it resolved. Nothing is installed or scheduled until it passes.
+    # Generate, then dry-run the exact script (no curl, no writes) and show what it
+    # resolved. The dry run is root, like the real cron run: as this user a root-only
+    # path would look missing. Nothing is installed or scheduled until it passes.
+    sudo -v || { fail "Need sudo to check and install the monitor - disk-check NOT installed."; return 1; }
     tmp=$(mktemp) || { fail "Could not create a temp file - disk-check NOT installed."; return 1; }
     # The temp file holds the Kuma push URL: remove it on every way out of this
     # function (return or Ctrl-C/TERM). Traps are shell-global, so the handler
@@ -4949,11 +6267,11 @@ step_disk_monitor() {
     trap "rm -f '$tmp'; trap - RETURN INT TERM; kill -TERM \$BASHPID" TERM
     _disk_check_script "$push_url" "$env_file" > "$tmp"
     info "Checking what the monitor will watch..."
-    dry_out=$(DISKCHECK_DRYRUN=1 bash "$tmp" 2>&1) || dry_rc=$?
+    dry_out=$(sudo env DISKCHECK_DRYRUN=1 bash "$tmp" 2>&1) || dry_rc=$?
     echo "$dry_out" | sed 's/^/    /'
     if (( dry_rc == 4 )); then
         fail "The monitor would be blind (see above) - disk-check NOT installed."
-        info "Run this from the repo checkout that holds your .env (federver -> 14 -> 7, or ~/privcloud/setup.sh on the server)."
+        info "Run this from the repo checkout that holds your .env (federver -> 16 -> 6, or ~/privcloud/setup.sh on the server)."
         _disk_check_existing_note
         return 1
     elif (( dry_rc != 0 && dry_rc != 1 )); then
@@ -5020,42 +6338,153 @@ LOGJSON
 # Copies are append-only unless the user types "delete" at _mirror_ask. A mirror
 # first passes a source guard (an empty/unmounted source would wipe the
 # destination), then a dry run that lists what would be deleted, then a typed
-# y/N. Scheduled jobs store their mode in the script (MODE=) and repeat the
-# guard on every run, so _mirror_check_here/_mirror_guard (+ ssh, _shq) are
-# copied into the job script with `declare -f` - cron has no federver functions.
+# y/N. A scheduled job keeps its mode in its record (see "Sync jobs" below) and every
+# run repeats the guard (_mirror_guard) and an unattended wipe cap.
 
-# Prints ok | missing | empty | unmounted | unknown (no findmnt to ask) for a
-# path on THIS machine. Always returns 0 - callers read the verdict, so a failed ssh/sudo (no output) is never
-# mistaken for "ok". Under /mnt, /media and /run/media the path must sit on a
-# real mount whose source is a /dev/* device: an autofs/stub mountpoint
-# (source systemd-1) or a bare folder on the system disk is "unmounted".
-_mirror_check_here() {
-    local p=$1 t s r
-    [[ -e "$p" ]] || { echo missing; return 0; }
-    # Listing first also triggers an idle automount before findmnt looks.
-    if [[ -d "$p" && -z "$(ls -A "$p" 2>/dev/null)" ]]; then echo empty; return 0; fi
-    for r in ${_MIRROR_DRIVE_ROOTS:-/mnt /media /run/media}; do
-        [[ "$p" == "$r"/* ]] || continue
-        command -v findmnt >/dev/null || { echo unknown; return 0; }
-        t=$(findmnt -n -o TARGET -T "$p" 2>/dev/null)
-        s=$(findmnt -n -o SOURCE -T "$p" 2>/dev/null)
-        if [[ -z "$t" || "$t" == / || "$s" != /dev/* ]]; then echo unmounted; return 0; fi
+# ── One drive-mount verdict ──────────────────────────────────────────────────
+# Every "is this path really on a mounted drive?" question asks _drive_verdict;
+# callers only map its answer. Shipped to the server / into job scripts together
+# with _DRIVE_ROOTS (declare -p _DRIVE_ROOTS; declare -f _drive_verdict).
+_DRIVE_ROOTS="/mnt /media /run/media"   # paths under these are drive-backed (a constant: no env override)
+
+# _drive_verdict <path> prints exactly one of
+#   ok        the path is there (and, under _DRIVE_ROOTS, on a real mount)
+#   missing   the path is not there (an existing folder we cannot list is not missing:
+#             its emptiness is unknown, so it counts as not empty)
+#   empty     there, but nothing in it (under _DRIVE_ROOTS: on a real mount)
+#   unmounted under _DRIVE_ROOTS but a bare folder on the system disk, or an
+#             autofs/stub mount: findmnt must find a mount that is not / and
+#             whose SOURCE is a /dev/* device
+#   unknown   under _DRIVE_ROOTS and findmnt is not installed: cannot tell
+# Callers that delete, start services or create folders must refuse on anything
+# but ok (and empty where an empty folder is fine); a path outside _DRIVE_ROOTS
+# is not drive-backed, so only missing/empty/ok apply. Always returns 0.
+# One listing pokes the path first, which wakes an idle automount. A drive path
+# that is not ok is looked at up to 3 times, 1 s apart (a slow spin-up must not
+# read as unplugged); a healthy drive never waits.
+_drive_verdict() {
+    local p=$1 r t s i v list known drive=""
+    for r in $_DRIVE_ROOTS; do
+        if [[ "$p" == "$r"/* ]]; then drive=1; fi
     done
-    echo ok
+    for i in 1 2 3; do
+        known=1
+        list=$(ls -A -- "$p" 2>/dev/null) || known=""
+        if [[ -z "$known" && ! -e "$p" ]]; then
+            v=missing
+        elif [[ -n "$drive" ]]; then
+            command -v findmnt >/dev/null || { echo unknown; return 0; }
+            t=$(findmnt -n -o TARGET -T "$p" 2>/dev/null) || t=""
+            s=$(findmnt -n -o SOURCE -T "$p" 2>/dev/null) || s=""
+            if [[ -z "$t" || "$t" == / || "$s" != /dev/* ]]; then v=unmounted
+            elif [[ -n "$known" && -z "$list" ]]; then v=empty
+            else v=ok; fi
+        elif [[ -n "$known" && -z "$list" ]]; then v=empty
+        else v=ok; fi
+        if [[ "$v" == ok || -z "$drive" ]]; then break; fi
+        [[ "$i" == 3 ]] || sleep 1
+    done
+    echo "$v"
 }
 
-# Source guard: _mirror_guard <local|server|sudo> <path>. rc 0 = safe to mirror.
+# _existing_ancestor <path> prints <path>, or its nearest parent that exists. Plain string
+# work (no dirname, so it also runs where only a few tools are on PATH); a relative path
+# ends at ., an absolute one at /.
+_existing_ancestor() {
+    local a=$1
+    while [[ ! -e "$a" ]]; do
+        if [[ "$a" == */* ]]; then a=${a%/*}; [[ -n "$a" ]] || a=/; else a=.; fi
+    done
+    printf '%s\n' "$a"
+}
+
+# _dest_drive_verdict <path> prints ok when something may be written under <path> (a backup
+# destination, a new storage folder, a data path a service mounts), else the _drive_verdict
+# word (unmounted, unknown, ...) of the mount it would land on. Under _DRIVE_ROOTS the nearest
+# EXISTING ancestor must be on a real mount (ok, or empty = a fresh drive), so an unplugged
+# drive's folder is refused instead of filling the system disk; a root itself has no mount
+# below it. A path outside _DRIVE_ROOTS is the user's explicit choice: ok.
+_dest_drive_verdict() {
+    local d=$1 r a v drive=""
+    for r in $_DRIVE_ROOTS; do [[ "$d" == "$r"/* ]] && drive=1; done
+    [[ -n "$drive" ]] || { echo ok; return 0; }
+    a=$(_existing_ancestor "$d")
+    for r in $_DRIVE_ROOTS; do [[ "$a" == "$r" ]] && { echo unmounted; return 0; }; done
+    v=$(_drive_verdict "$a")
+    case $v in ok|empty) echo ok ;; *) echo "$v" ;; esac
+}
+
+# _drive_mount_point <path> prints the mount point <path> belongs to, for messages. A real
+# mount (findmnt: not /, SOURCE a /dev device) at the nearest existing ancestor is named
+# as it is; when nothing is mounted there it names where the drive would mount: /mnt/<name>,
+# or <root>/<user>/<name> under /media and /run/media. A path outside _DRIVE_ROOTS: itself.
+_drive_mount_point() {
+    local p=$1 a r t="" s="" n rest
+    a=$(_existing_ancestor "$p")
+    if command -v findmnt >/dev/null; then
+        t=$(findmnt -n -o TARGET -T "$a" 2>/dev/null) || t=""
+        s=$(findmnt -n -o SOURCE -T "$a" 2>/dev/null) || s=""
+        if [[ -n "$t" && "$t" != / && "$s" == /dev/* ]]; then echo "$t"; return 0; fi
+    fi
+    for r in $_DRIVE_ROOTS; do
+        [[ "$p" == "$r"/* ]] || continue
+        rest=${p#"$r"/}
+        n=2; [[ "$r" == */mnt ]] && n=1
+        echo "$r/$(cut -d/ -f1-$n <<<"$rest")"; return 0
+    done
+    echo "$p"
+}
+
+# _dest_check <local|server> <path>: may anything be written under <path> there? rc 0 = yes.
+# One call asks _dest_drive_verdict (and _drive_mount_point, for the message) on this
+# machine or, for server, over one ssh (declare -f, same pattern as _mirror_guard). Sets
+# _dest_v (the verdict word; "unreachable" when no answer came back) and _dest_mp (the
+# mount point <path> belongs to). Needs no sudo and no terminal: cron runs it too.
+_dest_check() {
+    local loc=$1 p=$2 out
+    if [[ "$loc" == server ]]; then
+        out=$({ declare -p _DRIVE_ROOTS; declare -f _drive_verdict _existing_ancestor _dest_drive_verdict _drive_mount_point
+                echo "_dest_drive_verdict $(_shq "$p"); _drive_mount_point $(_shq "$p")"; } \
+              | ssh "$SERVER_USER@$SERVER_IP" 'bash -s' 2>/dev/null) || out=""
+    else
+        out=$(_dest_drive_verdict "$p"; _drive_mount_point "$p")
+    fi
+    out=$(printf '%s' "$out" | tr -d '\r')
+    _dest_v=$(sed -n 1p <<<"$out"); _dest_mp=$(sed -n 2p <<<"$out")
+    [[ -n "$_dest_v" ]] || { _dest_v=unreachable; _dest_mp=$p; }
+    [[ "$_dest_v" == ok ]]
+}
+
+# _require_dest_drive <local|server> <path>: refuse (rc 1, nothing created) a destination
+# that is under _DRIVE_ROOTS but not on a mounted drive; the same rule as
+# _require_data_mount, for the sync / copy flows.
+_require_dest_drive() {
+    local loc=$1 p=$2
+    [[ "$loc" == server ]] && info "Checking the server's drives..."
+    _dest_check "$loc" "$p" && return 0
+    case $_dest_v in
+        unreachable) fail "Could not check the drive of $p$([[ "$loc" == server ]] && echo " on the server") - nothing written." ;;
+        unknown)     fail "Cannot check whether $_dest_mp is mounted (findmnt is missing) - nothing written." ;;
+        *)           fail "$p is on $_dest_mp, which is not mounted - plug in the drive or pick another path." ;;
+    esac
+    return 1
+}
+
+# Source guard: _mirror_guard <local|localsudo|server|sudo> <path>. rc 0 = safe to mirror.
 #   Otherwise sets _mirror_why (source missing | source empty | drive not mounted |
-#   could not check source: no verdict came back, e.g. server unreachable).
-#   server = the path is on the federver box (checked over ssh, same function);
-#   sudo   = same, as root, through _server_sudo_run (needs _SRV_PW).
+#   could not check source: no verdict came back, e.g. server unreachable, or
+#   findmnt missing - fail closed).
+#   Asks _drive_verdict; server = the path is on the federver box (checked over
+#   ssh, same function); sudo = same, as root, through _server_sudo_run (needs _SRV_PW);
+#   localsudo = this machine, as root (a root-owned source such as the Immich photos).
 _mirror_guard() {
     local loc=$1 p=$2 v=""
     case $loc in
-        local)  v=$(_mirror_check_here "$p") ;;
-        server) v=$({ declare -f _mirror_check_here; echo "_mirror_check_here $(_shq "$p")"; } \
+        local)  v=$(_drive_verdict "$p") ;;
+        localsudo) v=$(sudo bash -c "$(declare -p _DRIVE_ROOTS; declare -f _drive_verdict); _drive_verdict $(_shq "$p")") || v="" ;;
+        server) v=$({ declare -p _DRIVE_ROOTS; declare -f _drive_verdict; echo "_drive_verdict $(_shq "$p")"; } \
                     | ssh "$SERVER_USER@$SERVER_IP" 'bash -s' 2>/dev/null) || v="" ;;
-        sudo)   v=$(_server_sudo_run "$(declare -f _mirror_check_here); _mirror_check_here $(_shq "$p")") || v="" ;;
+        sudo)   v=$(_server_sudo_run "$(declare -p _DRIVE_ROOTS; declare -f _drive_verdict); _drive_verdict $(_shq "$p")") || v="" ;;
     esac
     v=$(printf '%s' "$v" | tr -d '\r' | tail -n 1)
     case $v in
@@ -5073,13 +6502,27 @@ _mirror_refuse() {
     info "Check the drive is plugged in and mounted, or press Enter at the copy-mode question for append only."
 }
 
+# A mirror that would delete more files than this, or a whole top-level folder,
+# needs the exact count typed instead of a y/N (_mirror_preview).
+MIRROR_WIPE_MIN=1000
+
+# Drop keys typed ahead (a leftover Enter must not answer the next question).
+# Only on a terminal; a pipe or heredoc on stdin is left alone.
+_mirror_flush() {
+    if [[ -t 0 ]]; then
+        while read -r -t 0.05 -n 10000 _; do :; done
+    fi
+    return 0
+}
+
 # The one question. Sets sync_mode=append|mirror; only the exact word "delete"
 # selects mirror.
 _mirror_ask() {
     local reply=""
     echo ""
-    echo "  Deleted at source → also delete at destination?"
-    printf '  Enter = no, append only · type "delete" = mirror: '
+    echo -e "  ${YELLOW}Deleted at source → also delete at destination?${NC}"
+    echo -en "  Enter = no, ${GREEN}append only${NC} · type \"${RED}delete${NC}\" = ${RED}mirror${NC}: "
+    _mirror_flush
     IFS= read -r reply || reply=""
     if [[ "$reply" == delete ]]; then
         sync_mode=mirror
@@ -5097,138 +6540,632 @@ _mirror_banner() {
 }
 
 # Dry-run command for an append-form copy command ("rsync <any flags> ...").
-# --out-format=%o|%n prints "del.|<name>" for every deletion.
-_mirror_dry_cmd() { _rsync_with "$1" "-n --delete --out-format='%o|%n'"; }
+# --out-format=%o|%l|%n prints "del.|0|<name>" for every deletion and "send|<bytes>|<name>"
+# for every transfer (the name stays last: it may contain "|").
+_mirror_dry_cmd() { _rsync_with "$1" "-n --delete --out-format='%o|%l|%n'"; }
 
 # Same command with a flag after "rsync" (--delete, or the literal $DELFLAG).
 _rsync_with() { printf 'rsync %s %s' "$2" "${1#rsync }"; }
 
-# Guard + dry run + typed y/N. _mirror_preview <loc> <src> <dest-label> <dry-cmd> <copy|save>
-#   copy: "Delete these N files at the destination?" (skipped when there is nothing to delete)
-#   save: scheduled job, always asks "Save this job as mirror?"
-# rc 0 = go ahead (_mirror_n = files + empty folders that will be deleted); 1 = refused,
-# failed or cancelled - the caller copies / saves nothing.
+# What a dry-run list (rsync --out-format='%o|%l|%n') would delete, counted. Files are
+# listed by name; a directory counts only when no deleted file sits under it (those go
+# with their files) = an empty folder. One awk pass: totals, then one G line per
+# top-level folder (count, files, empty folders, whole-folder flag, name). A folder is
+# "whole" when its own "name/" entry is in the list (rsync prints it when the
+# directory goes entirely). Sets _mirror_nf (files), _mirror_nd (empty folders),
+# _mirror_nwhole (whole top-level folders) and _mirror_groups (the G lines), plus what
+# would be copied: _mirror_ncopy (files sent) and _mirror_copybytes (their size).
+# The interactive preview and the unattended wipe cap both count with this.
+_mirror_scan() {  # list_file
+    local sum
+    sum=$(awk 'function top(x,   j) { j = index(x, "/"); return j ? substr(x, 1, j) : "(top level)" }
+        /^(send|recv)\|/ { p = $0; sub(/^[^|]*\|/, "", p); sz = p; sub(/\|.*/, "", sz); sub(/^[^|]*\|/, "", p)
+            if (p !~ /\/$/) { nc++; cb += sz }; next }
+        /^del\.\|/ { p = $0; sub(/^[^|]*\|[^|]*\|/, "", p)
+            if (p ~ /\/$/) { d[++nd] = p; next }
+            nf++; t = top(p); cnt[t]++; seen[t] = 1
+            while ((i = match(p, /\/[^\/]*$/)) > 0) { p = substr(p, 1, i - 1); if ((p "/") in has) break; has[p "/"] = 1 } }
+        END { for (i = 1; i <= nd; i++) { t = top(d[i]); seen[t] = 1
+                if (!(d[i] in has)) { ne++; em[t]++ }
+                if ((d[i] in has) && index(d[i], "/") == length(d[i])) whole[t] = 1 }
+              printf "T %d %d %d %.0f\n", nf, ne, nc, cb
+              for (t in seen) { if (t in whole) nw++; printf "G %d %d %d %d %s\n", cnt[t] + em[t], cnt[t] + 0, em[t] + 0, (t in whole), t }
+              print "W", nw + 0 }' "$1")
+    read -r _ _mirror_nf _mirror_nd _mirror_ncopy _mirror_copybytes <<<"$(grep '^T ' <<<"$sum")"
+    read -r _ _mirror_nwhole <<<"$(grep '^W ' <<<"$sum")"
+    _mirror_groups=$(grep '^G ' <<<"$sum") || _mirror_groups=""
+}
+
+# Longest the "how much would this free" measurement may run before it is given up (s).
+MIRROR_MEASURE_MAX=300
+
+# rsync reports no size for deletions, so measure the files a dry-run list would delete
+# where they live: ONE `du -lb --files0-from=-` (local, or one ssh to the server; no
+# sudo, no TTY) fed the NUL-separated absolute paths on stdin - never a process per file.
+# _mirror_measure <list> <local|server> <dest-root>. rc 0 sets _mirror_free (bytes) and
+# _mirror_gbytes (one "bytes<TAB>top-level folder" line per folder); rc 1 = could not
+# measure (du failed, timed out, Ctrl-C): both stay empty and the preview goes on.
+_mirror_measure() {
+    local list=$1 loc=$2 root=${3%/} out pid rc=0 i=0 intr=0 oldtrap msg="Measuring what the mirror would free…"
+    _mirror_free=""; _mirror_gbytes=""
+    out=$(mktemp "${TMPDIR:-/tmp}/mirror-size.XXXXXX") || return 1
+    if [[ -t 1 ]]; then _tick "  $msg"; else echo "  $msg"; fi
+    {
+        awk '/^del\.\|/ { p = $0; sub(/^[^|]*\|[^|]*\|/, "", p); if (p !~ /\/$/) print p }' "$list" |
+            awk -v r="$root" '{ print r "/" $0 }' | tr '\n' '\0' |
+            if [[ "$loc" == server ]]; then ssh "$SERVER_USER@$SERVER_IP" "du -lb --files0-from=-"; else du -lb --files0-from=-; fi
+    } > "$out" 2>/dev/null &
+    pid=$!
+    oldtrap=$(trap -p INT)
+    trap 'intr=1; pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null' INT
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 0.2; i=$((i + 1))
+        (( i % 5 == 0 )) && [[ -t 1 ]] && _tick "  $msg $((i / 5))s"
+        if (( i / 5 >= MIRROR_MEASURE_MAX )); then pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; rc=1; break; fi
+    done
+    wait "$pid" 2>/dev/null || { (( rc )) || rc=$?; }
+    if [[ -n "$oldtrap" ]]; then eval "$oldtrap"; else trap - INT; fi
+    [[ -t 1 ]] && printf '\r\033[K'
+    if (( rc != 0 || intr )); then rm -f "$out"; return 1; fi
+    local sum
+    sum=$(awk -F'\t' -v r="$root/" 'function top(x,   j) { j = index(x, "/"); return j ? substr(x, 1, j) : "(top level)" }
+        { n = $1; p = substr($0, length(n) + 2); if (index(p, r) == 1) p = substr(p, length(r) + 1)
+          tot += n; b[top(p)] += n }
+        END { printf "T %.0f\n", tot; for (t in b) printf "G %.0f\t%s\n", b[t], t }' "$out")
+    rm -f "$out"
+    read -r _ _mirror_free <<<"$(grep '^T ' <<<"$sum")"
+    _mirror_gbytes=$(grep '^G ' <<<"$sum" | cut -c3-) || _mirror_gbytes=""
+    [[ "$_mirror_free" =~ ^[0-9]+$ ]]
+}
+
+# After _mirror_scan: is the deletion wipe-sized (a whole top-level folder, or more
+# than MIRROR_WIPE_MIN files)? Interactive: the exact count must be typed. Unattended
+# job: skipped. rc 0 = wipe-sized.
+_mirror_wipe_sized() {
+    (( _mirror_nf + _mirror_nd > 0 && (_mirror_nwhole > 0 || _mirror_nf > MIRROR_WIPE_MIN) ))
+}
+
+# Guard + dry run + typed y/N. _mirror_preview <loc> <src> <dest-label> <dry-cmd> <copy|save> [<local|server> <dest-root>]
+#   dest-root = the folder rsync's destination operand names (the list's names are relative to it),
+#   on the local machine or the server: with it the summary also says how much the deletions free.
+#   copy: prints the summary only; the caller asks later with _mirror_confirm
+#   save: scheduled job, asks "Save this job as mirror?" itself
+# rc 0 = go ahead (_mirror_n = files + empty folders that will be deleted, plus
+# _mirror_what / _mirror_want for the question); 1 = refused, failed or cancelled
+# - the caller copies / saves nothing.
 _mirror_preview() {
-    local loc=$1 src=$2 dest=$3 dry=$4 ask=$5 out rc=0 all dels dirs nf nd what="" reply=""
-    _mirror_n=0
+    local loc=$1 src=$2 dest=$3 dry=$4 ask=$5 dloc=${6:-} droot=${7:-} rc=0 nf nd what="" sdir list
+    _mirror_n=0; _mirror_want=""; _mirror_what=""
     if ! _mirror_guard "$loc" "$src"; then _mirror_refuse "$src"; return 1; fi
+    # The dry run reads both trees and can take minutes, so say what is going on
+    # and (on a terminal) tick the elapsed seconds on that line. The full output
+    # streams into a private list file (names can be private), never a shell
+    # variable: a mirror into the wrong folder can list millions of files.
+    sdir=${XDG_STATE_HOME:-$HOME/.local/state}/federver
+    list=$sdir/mirror-preview-$(date +%Y%m%d-%H%M%S).txt
+    if ! ( umask 077; mkdir -p "$sdir" && : > "$list" ) 2>/dev/null; then
+        fail "Could not create the preview list file in $sdir - nothing changed."; return 1
+    fi
+    local pid t=0 nd nc live msg="Checking what a mirror would delete (nothing is copied)"
+    if [[ -t 1 ]]; then _tick "  Checking mirror…"; else echo "  $msg..."; fi
     if [[ "$loc" == sudo ]]; then
-        out=$(_server_sudo_run "exec 2>&1; $dry") || rc=$?
+        _server_sudo_run "exec 2>&1; $dry" > "$list" &
+    elif [[ "$loc" == localsudo ]]; then
+        bash -c "sudo $dry" > "$list" 2>&1 &
     else
-        out=$(bash -c "$dry" 2>&1) || rc=$?
+        bash -c "$dry" > "$list" 2>&1 &
+    fi
+    pid=$!
+    # Ctrl-C: stop the dry run (it ignores SIGINT as a background job), drop the
+    # partial list, copy / save nothing. Trap is scoped to this wait.
+    local intr=0 oldtrap
+    oldtrap=$(trap -p INT)
+    trap 'intr=1; pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null' INT
+    if [[ -t 1 ]]; then
+        while kill -0 "$pid" 2>/dev/null; do
+            sleep 1; t=$((t + 1))
+            # what rsync has found so far, read from the list file (one awk pass)
+            # "to delete" counts files only, exactly what the summary counts (folders are listed there apart)
+            read -r nd nc < <(awk '/^del\.\|/ { if ($0 !~ /\/$/) d++; next } /^(send|recv)\|/ { c++ }
+                END { print d + 0, c + 0 }' "$list")
+            live=""
+            if (( nd + nc > 0 )); then
+                live=" · $(_commas "$nd") to delete"
+                live+=" · $(_commas "$nc") to copy"
+            fi
+            _tick "  Checking mirror… ${t}s${live}"
+        done
+    fi
+    wait "$pid" || rc=$?
+    (( intr )) && { wait "$pid" 2>/dev/null || true; }
+    if [[ -n "$oldtrap" ]]; then eval "$oldtrap"; else trap - INT; fi
+    [[ -t 1 ]] && printf '\r\033[K'
+    if (( intr )); then
+        rm -f "$list"
+        echo ""
+        return 1
     fi
     if (( rc != 0 )); then
+        rm -f "$list"
         fail "Could not preview the deletions (rsync exit $rc) - nothing changed."
         return 1
     fi
-    # Files are listed by name; a directory counts only when no deleted file
-    # sits under it (those go with their files) = an empty folder.
-    all=$(printf '%s\n' "$out" | sed -n 's/^del\.|//p')
-    dels=$(printf '%s\n' "$all" | grep -v '/$' || true)
-    dirs=$(printf '%s\n' "$all" | awk '/\/$/ { d[++nd] = $0; next }
-        { p = $0; while ((i = match(p, /\/[^\/]*$/)) > 0) { p = substr(p, 1, i - 1); has[p "/"] = 1 } }
-        END { for (i = 1; i <= nd; i++) if (!(d[i] in has)) print d[i] }')
-    nf=$(printf '%s\n' "$dels" | grep -c . || true)
-    nd=$(printf '%s\n' "$dirs" | grep -c . || true)
+    # The ticker line is gone now; on a terminal leave one line saying the check ran
+    # (a fast check would otherwise leave no trace at all).
+    [[ -t 1 ]] && echo "  Checked mirror in ${t}s."
+    _mirror_scan "$list"
+    nf=$_mirror_nf; nd=$_mirror_nd
     _mirror_n=$((nf + nd))
+    if (( _mirror_n == 0 )); then rm -f "$list"; else
+        local old=()   # keep only the newest 5 lists
+        mapfile -t old < <(ls -1 "$sdir"/mirror-preview-*.txt 2>/dev/null | sort -r | tail -n +6)
+        (( ${#old[@]} )) && rm -f -- "${old[@]}"
+    fi
+    local cp_line
+    cp_line="  To copy:    $(_commas "$_mirror_ncopy") file$([[ $_mirror_ncopy == 1 ]] || echo s), $(_size_h "$_mirror_copybytes")"
+    if (( nf > 0 )) && [[ -n "$dloc" && -n "$droot" ]]; then
+        _mirror_measure "$list" "$dloc" "$droot" || true
+    fi
     [[ "$ask" == save ]] && echo -e "  ${YELLOW}⚠ Every scheduled run will delete destination files that are gone from the source.${NC}"
     if (( nf > 0 )); then
-        what="${nf} file$([[ $nf == 1 ]] || echo s)"
-        (( nd > 0 )) && what+=" (+ ${nd} empty folder$([[ $nd == 1 ]] || echo s))"
+        what="$(_commas "$nf") file$([[ $nf == 1 ]] || echo s)"
+        (( nd > 0 )) && what+=" (+ $(_commas "$nd") empty folder$([[ $nd == 1 ]] || echo s))"
         echo -e "  ${YELLOW}⚠ ${what} would be deleted at ${dest}:${NC}"
-        printf '%s\n' "$dels" | head -n 5 | sed 's/[[:cntrl:]]//g; s/^/    /'
-        (( nf > 5 )) && echo "    ... and $((nf - 5)) more"
     elif (( nd > 0 )); then
-        what="${nd} empty folder$([[ $nd == 1 ]] || echo s)"
+        what="$(_commas "$nd") empty folder$([[ $nd == 1 ]] || echo s)"
         echo -e "  ${YELLOW}⚠ ${what} would be removed at ${dest}:${NC}"
-        printf '%s\n' "$dirs" | head -n 5 | sed 's/[[:cntrl:]]//g; s/^/    /'
-        (( nd > 5 )) && echo "    ... and $((nd - 5)) more"
     else
         ok "Nothing to delete - destination has no extra files."
+        echo "$cp_line"
         [[ "$ask" == copy ]] && return 0
     fi
-    if [[ "$ask" == save ]]; then
+    if (( _mirror_n > 0 )); then
+        echo "$cp_line"
+        if (( nf == 0 )); then echo "  To delete:  $what"
+        elif [[ -n "$_mirror_free" ]]; then echo "  To delete:  $what, frees $(_size_h "$_mirror_free")"
+        elif [[ -n "$dloc" && -n "$droot" ]]; then echo "  To delete:  $what, frees ? (could not measure)"
+        else echo "  To delete:  $what"; fi
+        # Top 5 top-level folders by count; the rest are summed up.
+        local _c _f _e _w _name ng=0 line
+        while read -r _ _c _f _e _w _name; do
+            ng=$((ng + 1)); (( ng > 5 )) && continue
+            line="$(_commas "$_f") file$([[ $_f == 1 ]] || echo s)"
+            (( _f == 0 )) && line="$(_commas "$_e") empty folder$([[ $_e == 1 ]] || echo s)"
+            (( _f > 0 && _e > 0 )) && line+=" (+ $(_commas "$_e") empty folder$([[ $_e == 1 ]] || echo s))"
+            if [[ -n "$_mirror_gbytes" && $_f -gt 0 ]]; then
+                line+=", $(_size_h "$(awk -F'\t' -v n="$_name" '$2 == n { print $1; exit }' <<<"$_mirror_gbytes")")"
+            fi
+            (( _w )) && line+="  ← whole folder deleted"
+            printf '    %s  %s\n' "$(sed 's/[[:cntrl:]]//g' <<<"$_name")" "$line"
+        done < <(sort -k2,2nr -k6 <<<"$_mirror_groups")
+        (( ng > 5 )) && echo "    ... and $((ng - 5)) more folders"
+        echo "  Full list: $list"
+    fi
+    # What the one question will say (asked by _mirror_delete_q): a wipe-sized
+    # deletion needs the exact count typed instead of a y/N.
+    _mirror_what=$what
+    _mirror_want=""
+    _mirror_wipe_sized && _mirror_want=$(( nf > 0 ? nf : nd ))
+    # A one-time copy asks after its summary box (_mirror_confirm); a scheduled
+    # job asks here, once, at creation.
+    [[ "$ask" == save ]] && { _mirror_delete_q save; return; }
+    return 0
+}
+
+# The deletion question: typed count when the wipe guard applied, else y/N.
+# Wording follows the mode: copy = "... and copy", save = "... save this job".
+# rc 0 = confirmed; 1 = cancelled (nothing changed).
+_mirror_delete_q() {  # copy|save
+    local reply=""
+    _mirror_flush   # keys typed during the dry run / before the box must not answer it
+    if [[ -n "$_mirror_want" ]]; then
+        if [[ "$1" == save ]]; then
+            echo -en "  ${RED}Type $(_commas "$_mirror_want") to save this job as mirror, Enter = cancel:${NC} "
+        else
+            echo -en "  ${RED}Type $(_commas "$_mirror_want") to delete and copy, Enter = cancel:${NC} "
+        fi
+        read -r reply || reply=""
+        if [[ "${reply//,/}" == "$_mirror_want" ]]; then return 0; fi
+        return 1
+    fi
+    if [[ "$1" == save ]]; then
         printf '  Save this job as mirror? [y/N]: '
     else
-        printf '  Delete these %s at the destination? [y/N]: ' "$what"
+        printf '  Delete these %s and copy? [y/N]: ' "$_mirror_what"
     fi
     read -r reply || reply=""
     if [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]; then return 0; fi
-    info "Cancelled - nothing changed."
     return 1
 }
 
-# MODE=/DELFLAG/guard block of a sync-job script, between markers so
-# _sync_job_set_mode (14 → 3) can swap it. Append: just the two assignments.
-_sync_mirror_block() {  # mode loc src_path job_name
-    echo "# >>> copy mode (federver 14 → 3 'Change copy mode' rewrites this block)"
-    echo "MODE=$1"
-    if [[ "$1" == mirror ]]; then
-        declare -f ssh _shq _mirror_check_here _mirror_guard
-        echo "DELFLAG=--delete"
-        echo "_mirror_guard $2 $(_shq "$3") || {"
-        echo "    printf '%s: SKIPPED %s - %s (mirror refused, nothing deleted)\\n' \"\$(date '+%Y-%m-%d %H:%M:%S')\" $(_shq "$4") \"\$_mirror_why\""
-        echo "    exit 0"
-        echo "}"
+# The single confirmation of a one-time copy, asked right after its summary box.
+# Append (or a mirror with nothing to delete): Proceed? [y/N]. Mirror with
+# deletions: the deletion question from the preview replaces Proceed?.
+# rc 0 = go; 1 = cancelled.
+_mirror_confirm() {
+    if [[ "$sync_mode" == mirror ]] && (( _mirror_n > 0 )); then _mirror_delete_q copy; return; fi
+    _mirror_flush
+    read -p "  Proceed? [y/N] " -n 1 -r
+    echo ""
+    [[ $REPLY =~ ^[Yy]$ ]] || return 1
+}
+
+# A source that is a symlink to a directory: `rsync link dest/` copies the link itself (a few
+# bytes), not the folder. _dirlink_target <local|server> <path> prints the real path and returns 0
+# for such a source, returns 1 otherwise (a server source is checked over one ssh).
+_dirlink_target() {
+    local p=${2%/}
+    if [[ "$1" == server ]]; then
+        ssh "$SERVER_USER@$SERVER_IP" "[ -L $(_shq "$p") ] && [ -d $(_shq "$p") ] && readlink -f $(_shq "$p")" 2>/dev/null
     else
-        echo "DELFLAG="
+        [[ -L "$p" && -d "$p" ]] && readlink -f "$p"
     fi
-    echo "# <<< copy mode"
 }
 
-_sync_job_mode() {  # script_path -> mirror | append (no MODE= line = legacy = append)
-    local m
-    m=$(sed -n 's/^MODE=//p' "$1" 2>/dev/null | head -n 1)
-    [[ "$m" == mirror ]] && echo mirror || echo append
+# One-time copies, right after _pick_copy_mode: copy mode "folder" with a symlinked source becomes
+# a contents copy of the real folder into <dst_path>/<link name>/, so the user gets the real files
+# under the name they picked. Sets (the caller's variables, as _pick_copy_mode sets copy_mode)
+# copy_mode, dst_path and link_note (the "From:" suffix). Args: src_loc src_path
+_fold_dirlink() {
+    local t
+    [[ "$copy_mode" == folder ]] || return 0
+    t=$(_dirlink_target "$1" "$2") || return 0
+    copy_mode=contents
+    dst_path="${dst_path%/}/$(basename "${2%/}")"
+    link_note=" (symlink → $t)"
+    info "ℹ ${2%/} is a symlink to $t - copying the real folder into $dst_path/"
 }
 
-# One "# Key: value" header line of a job script (first match; empty if none).
-_sync_job_field() {  # script_path key
-    sed -n "s/^# $2: //p" "$1" | head -n 1
-}
-
-# Rewrite a job script's mode in place (also upgrades pre-mirror scripts).
-_sync_job_set_mode() {  # script_path mode
-    local sp=$1 mode=$2 dir src name loc blk tmp
-    dir=$(_sync_job_field "$sp" Direction)
-    src=$(_sync_job_field "$sp" Source)
-    name=$(_sync_job_field "$sp" "Sync job")
-    if [[ -z "$src" || -z "$name" ]]; then fail "Job script has no Source/name header - mode not changed."; return 1; fi
-    [[ "$dir" == download ]] && loc=server || loc=local
-    blk=$(mktemp) && tmp=$(mktemp "$sp.XXXXXX") || return 1
-    _sync_mirror_block "$mode" "$loc" "$src" "$name" > "$blk"
-    awk -v blk="$blk" '
-        function emit(   l) { while ((getline l < blk) > 0) print l; close(blk); done = 1 }
-        /^# >>> copy mode/ { skip = 1; if (!done) emit(); next }
-        skip && /^# <<< copy mode/ { skip = 0; next }
-        skip { next }
-        !done && /^echo "\[\$\(date/ { emit() }
-        /^rsync / && $0 !~ /\$DELFLAG/ { sub(/^rsync /, "rsync $DELFLAG ") }
-        # Old finish line logged "(exit $?)" = the date substitution (always 0):
-        # capture the rsync code first, log it, and exit with it.
-        /^echo ".*Sync finished: .*\(exit \$\?\)"$/ {
-            sub(/\(exit \$\?\)/, "(exit $rc)"); print "rc=$?"; print; print "exit $rc"; next }
-        { print }' "$sp" > "$tmp"
-    chmod --reference="$sp" "$tmp"
-    if bash -n "$tmp" 2>/dev/null && mv "$tmp" "$sp" && [[ "$(_sync_job_mode "$sp")" == "$mode" ]]; then
-        rm -f "$blk"
-        return 0
-    fi
-    rm -f "$blk" "$tmp"
-    fail "Could not rewrite $sp - mode not changed."
-    return 1
+# Source size for the "From:" line. A symlink to a folder is measured as the
+# folder (trailing slash); plain `du -sh link` measures the link itself: 0.
+_src_size() {
+    local p=$1
+    [[ -d "$p" ]] && p=${p%/}/
+    du -sh "$p" 2>/dev/null | awk '{print $1}'
 }
 
 # One-time copies: ask the mode and, for a mirror, guard + preview + confirm.
 # rc 0 = go on (sync_mode set; also fills the caller's mirror_flag array with
-# --delete for a mirror), 2 = refused / cancelled (nothing changed).
-_mirror_gate() {  # src_loc src_path dest_label append_cmd
+# --delete for a mirror), 3 = refused / cancelled (nothing changed).
+_mirror_gate() {  # src_loc src_path dest_label append_cmd dest_loc dest_root
     mirror_flag=()
     _mirror_ask
     [[ "$sync_mode" == mirror ]] || return 0
-    _mirror_preview "$1" "$2" "$3" "$(_mirror_dry_cmd "$4")" copy || return 2
+    _mirror_preview "$1" "$2" "$3" "$(_mirror_dry_cmd "$4")" copy "$5" "$6" || return 3
     mirror_flag=(--delete)
     return 0
+}
+
+# ── Sync jobs: one record, one launcher, one run ─────────────────────────────
+# A recurring sync job is a record $HOME/.local/share/sync-jobs/<name>.job (KEY=VALUE,
+# one line each, private, read WITHOUT `source`) plus a two-line launcher
+# $HOME/.local/bin/sync-<name>.sh that cron / the systemd timer run:
+#     exec <this script> --run-job <name>
+# Nothing about the server (user, address) and no function is copied into either: the
+# run (_sync_job_run) loads the record and the config file and picks the address then.
+# Creating or editing a job rewrites the record; nothing patches script text.
+_SYNC_REC_KEYS="name direction src_loc src dest_loc dest copy_mode mode sched_kind sched created"
+
+# Write the record from the J_<key> globals (atomic: temp file + mv, mode 600).
+_sync_rec_write() {
+    local f="$HOME/.local/share/sync-jobs/$J_name.job" tmp k v
+    for k in $_SYNC_REC_KEYS; do
+        v=J_$k; v=${!v}
+        if [[ "$v" == *$'\n'* ]]; then fail "A job value cannot hold a line break ($k) - nothing saved."; return 1; fi
+    done
+    mkdir -p "${f%/*}" || return 1
+    tmp=$(umask 077; mktemp "$f.XXXXXX") || return 1
+    for k in $_SYNC_REC_KEYS; do v=J_$k; printf '%s=%s\n' "$k" "${!v}"; done > "$tmp"
+    mv -f "$tmp" "$f"
+}
+
+# Load <name>'s record into the J_<key> globals (plain KEY=VALUE parse, values literal).
+# rc 1 = no such record or one without the fields a run needs.
+_sync_rec_load() {  # name
+    local f="$HOME/.local/share/sync-jobs/$1.job" line k
+    [[ -f "$f" ]] || return 1
+    for k in $_SYNC_REC_KEYS; do printf -v "J_$k" '%s' ""; done
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *=* ]] || continue
+        k=${line%%=*}
+        case " $_SYNC_REC_KEYS " in *" $k "*) printf -v "J_$k" '%s' "${line#*=}" ;; esac
+    done < "$f"
+    [[ "$J_name" == "$1" && "$J_direction" =~ ^(upload|download)$ && -n "$J_src" && -n "$J_dest" && "$J_mode" =~ ^(append|mirror)$ ]]
+}
+
+# The launcher cron and the timer run: two lines, no logic, nothing about the server.
+_sync_write_launcher() {  # name
+    local f="$HOME/.local/bin/sync-$1.sh" tmp
+    mkdir -p "${f%/*}" || return 1
+    tmp=$(mktemp "$f.XXXXXX") || return 1
+    printf '#!/bin/bash\nexec %s --run-job %s\n' "$(_shq "$_FV_SELF")" "$(_shq "$1")" > "$tmp"
+    chmod 755 "$tmp"
+    if bash -n "$tmp" 2>/dev/null && mv -f "$tmp" "$f"; then return 0; fi
+    rm -f "$tmp"; return 1
+}
+
+# Job names are [a-z0-9_-]. _sync_default_name turns a path into one; _sync_valid_name
+# prints the one-line reason and returns 1 when a typed name has any other character.
+_sync_default_name() {  # path
+    local n=${1%/}
+    n=${n##*/}; n=${n,,}; n=${n//[^a-z0-9_-]/-}
+    printf '%s' "${n:-job}"
+}
+_sync_valid_name() {  # name
+    local bad=${1//[a-z0-9_-]/}
+    if [[ -z "$1" ]]; then echo "a job name cannot be empty"; return 1; fi
+    if [[ -n "$bad" ]]; then echo "'${bad:0:1}' is not allowed in a job name (use a-z, 0-9, - and _)"; return 1; fi
+}
+
+# The rsync operands of the loaded record (J_*), for the address in SERVER_IP:
+#   _sj_src / _sj_dst  what rsync gets,   _sj_root  the folder _sj_dst names,   _sj_shown  the destination folder as the user
+#   sees it (the folder's own name is added in copy mode "folder"),
+#   _sj_cmd  the append-form command line (what the mirror preview dry-runs).
+_sync_job_operands() {
+    local s=${J_src%/} d=${J_dest%/} rs cm=$J_copy_mode
+    # a symlinked source folder: copy the real folder's contents into <dest>/<link name>/
+    if [[ "$cm" == folder ]] && _dirlink_target "$J_src_loc" "$s" >/dev/null; then cm=contents; d=$d/${s##*/}; fi
+    _sj_root=$d; _sj_shown=$d; [[ "$cm" == folder ]] && _sj_shown=$d/${s##*/}
+    rs=$s/; [[ "$cm" == folder ]] && rs=$s
+    if [[ "$J_direction" == upload ]]; then
+        _sj_src=$rs; _sj_dst="$SERVER_USER@$SERVER_IP:$d/"
+    else
+        _sj_src="$SERVER_USER@$SERVER_IP:$rs"; _sj_dst="$d/"
+    fi
+    _sj_cmd="rsync $_RSYNC_FLAGS $(_shq "$_sj_src") $(_shq "$_sj_dst")"
+}
+
+# Everything one run does, for the loaded record. rc = rsync's own exit code (or 255
+# server unreachable, 2 no server configured, 1 the destination could not be made);
+# 100 = a mirror was refused (guard or wipe cap): already logged, nothing deleted.
+# Never uses sudo and never needs a terminal: it runs from cron.
+_sync_job_steps() {  # [nocap]
+    local nocap=${1:-} ep rc=0 list n
+    local SERVER_IP=$SERVER_IP   # this run's address stays inside this run
+    if [[ -z "$SERVER_USER" || -z "$SERVER_IP" ]]; then
+        echo "No server set: SERVER_USER / SERVER_IP missing (${FEDERVER_CONFIG})."; return 2
+    fi
+    ep=$(_pick_server_endpoint) || {
+        echo "Server unreachable: neither $SERVER_IP nor ${SERVER_HOST_TS:-(no Tailscale name set)} answered on port 22."; return 255; }
+    SERVER_IP=$ep
+    _sync_job_operands
+    if [[ "$J_mode" == mirror ]]; then
+        if ! _mirror_guard "$J_src_loc" "$J_src"; then
+            printf '%s: SKIPPED %s - %s (mirror refused, nothing deleted)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$J_name" "$_mirror_why"
+            return 100
+        fi
+    fi
+    if ! _dest_check "$J_dest_loc" "$J_dest"; then
+        # cron has no terminal: say it in the log; Status reads the SKIPPED line
+        printf '%s: SKIPPED %s - destination drive %s (%s), nothing written\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$J_name" \
+            "$([[ "$_dest_v" == unknown || "$_dest_v" == unreachable ]] && echo "could not be checked" || echo "not mounted")" "$_dest_mp"
+        return 100
+    fi
+    if [[ "$J_direction" == upload ]]; then
+        ssh "$SERVER_USER@$SERVER_IP" "mkdir -p $(_shq "$_sj_shown")" || rc=$?
+    else
+        mkdir -p -- "$_sj_shown" || rc=$?
+    fi
+    if (( rc != 0 )); then echo "Could not create the destination $_sj_shown (exit $rc); nothing here runs as root."; return $((rc == 255 ? 255 : 1)); fi
+    if [[ "$J_mode" == mirror && -z "$nocap" ]]; then
+        # Same count and limit as the interactive preview, but nobody is here to type
+        # the count: a wipe-sized deletion is skipped, never done.
+        list=$(mktemp) || return 1
+        bash -c "$(_mirror_dry_cmd "$_sj_cmd")" > "$list" 2>&1 || rc=$?
+        if (( rc != 0 && rc != 24 )); then
+            rm -f "$list"; echo "Could not check what a mirror would delete (rsync exit $rc) - nothing deleted."; return $rc
+        fi
+        _mirror_scan "$list"; rm -f "$list"
+        if _mirror_wipe_sized; then
+            n=$(( _mirror_nf > 0 ? _mirror_nf : _mirror_nd ))
+            printf '%s: SKIPPED %s - would delete %s %s (over the mirror limit), nothing deleted\n' \
+                "$(date '+%Y-%m-%d %H:%M:%S')" "$J_name" "$n" "$([[ $_mirror_nf -gt 0 ]] && echo files || echo 'empty folders')"
+            return 100
+        fi
+        rc=0
+    fi
+    local -a args
+    read -ra args <<<"$_RSYNC_FLAGS"
+    [[ "$J_mode" == mirror ]] && args+=(--delete)
+    rsync "${args[@]}" "$_sj_src" "$_sj_dst" || rc=$?
+    return $rc
+}
+
+# Run the loaded record once and log the way Status reads it: a start line and a
+# "Sync finished: <name> (exit N)" line with rsync's real code. 24 (files vanished
+# while copying) counts as success. A refused mirror logs its own SKIPPED line instead
+# and returns 0. Decision: exit 24 -> "ok (some files vanished)".
+_sync_job_go() {  # [nocap]
+    local rc=0 note=""
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting sync: $J_name"
+    _sync_job_steps "$1" || rc=$?
+    (( rc == 100 )) && return 0
+    if (( rc == 24 )); then rc=0; note=", some files vanished"; fi
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Sync finished: $J_name (exit ${rc}${note})"
+    return $rc
+}
+
+# The one place a recurring job runs (cron, timer, Run now, the first run after
+# creating it): load the record, run it. nocap = the user has just confirmed the
+# deletions, so the unattended wipe cap does not apply.
+_sync_job_run() {  # name [nocap]
+    if ! _sync_rec_load "$1"; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting sync: $1"
+        echo "No usable job record for '$1' ($HOME/.local/share/sync-jobs/$1.job)."
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Sync finished: $1 (exit 2)"
+        return 2
+    fi
+    _sync_job_go "${2:-}"
+}
+
+# A job's copy mode from its record: mirror | append | "-" (no usable record).
+_sync_rec_mode() {  # name
+    if _sync_rec_load "$1"; then echo "$J_mode"; else echo "-"; fi
+}
+
+# ── Converting an old job script (the only code that reads one) ──────────────
+# Before the launcher design each job was a generated script holding its own rsync
+# line. _sync_job_import_legacy reads only the fields that generator ever wrote
+# (header comments, MODE=, one rsync line) and converts a job when EVERYTHING maps;
+# anything ambiguous leaves the script untouched, with the reason in _import_why.
+# It never edits script text: the old script is copied to <script>.bak, then the
+# launcher replaces it (one atomic mv, so cron never sees a missing file).
+
+# Split one shell line into words, honouring only the quoting printf %q / a plain
+# hand-written line can hold: backslash escapes, 'single', "double without $ ` or \".
+# The literal word $DELFLAG is kept as a word. Anything else with meaning to the
+# shell ($ ; | & < > ( ) ` #, $'...') refuses. Never evaluates anything. -> _tok[]
+_sync_tokenize() {  # line ; rc 1 = unusual, _tok_why says what
+    local s=$1 i=0 n=${#1} c cur="" have=0 mode=n
+    _tok=(); _tok_why=""
+    while (( i < n )); do
+        c=${s:i:1}; i=$((i + 1))
+        case $mode in
+            n)
+                case $c in
+                    ' '|$'\t') if (( have )); then _tok+=("$cur"); cur=""; have=0; fi ;;
+                    "'") mode=s; have=1 ;;
+                    '"') mode=d; have=1 ;;
+                    '\') (( i < n )) || { _tok_why="a line ending in a backslash"; return 1; }
+                         cur+=${s:i:1}; i=$((i + 1)); have=1 ;;
+                    '$') if (( ! have )) && [[ "${s:i-1:8}" == '$DELFLAG' && ( $((i + 7)) -ge $n || "${s:i+7:1}" == ' ' ) ]]; then
+                             _tok+=('$DELFLAG'); i=$((i + 7))
+                         else _tok_why="a \$ in the rsync line"; return 1; fi ;;
+                    ';'|'|'|'&'|'<'|'>'|'('|')'|'`') _tok_why="'$c' in the rsync line"; return 1 ;;
+                    '#') if (( have )); then cur+=$c; else _tok_why="a # in the rsync line"; return 1; fi ;;
+                    *) cur+=$c; have=1 ;;
+                esac ;;
+            s) if [[ "$c" == "'" ]]; then mode=n; else cur+=$c; fi ;;
+            d) case $c in
+                   '"') mode=n ;;
+                   '$'|'`'|'\') _tok_why="'$c' inside double quotes"; return 1 ;;
+                   *) cur+=$c ;;
+               esac ;;
+        esac
+    done
+    if [[ "$mode" != n ]]; then _tok_why="an unclosed quote"; return 1; fi
+    if (( have )); then _tok+=("$cur"); fi
+    return 0
+}
+
+# Convert <name>'s old script (cron line / timer already known: kind + schedule).
+# rc 0 = converted (record + launcher written, old script kept as .bak, one notice
+# line printed); 1 = refused, _import_why holds the reason and the script is untouched.
+_sync_job_import_legacy() {  # name sched_kind sched
+    local name=$1 kind=$2 sched=$3 sp="$HOME/.local/bin/sync-$1.sh"
+    local line inblock=0 h_name="" h_dir="" h_src="" h_dest="" created="" mode=append delflag="" guard=""
+    local f_user="" f_ip="" nrsync=0 rline="" first
+    _import_why=""
+    [[ -f "$sp" ]] || { _import_why="script not found"; return 1; }
+    while IFS= read -r line; do
+        if (( inblock )); then
+            case $line in
+                '# <<< copy mode'*) inblock=0 ;;
+                MODE=*)    mode=${line#MODE=} ;;
+                DELFLAG=*) delflag=${line#DELFLAG=} ;;
+                '_mirror_guard '*' || {')
+                    _sync_tokenize "${line% || \{}" || { _import_why="unusual guard line ($_tok_why)"; return 1; }
+                    guard="${_tok[1]} ${_tok[2]}" ;;
+            esac
+            continue
+        fi
+        case $line in
+            '')                    ;;
+            '#!'*)                 ;;
+            '# >>> copy mode'*)    inblock=1 ;;
+            '# Sync job: '*)       h_name=${line#'# Sync job: '} ;;
+            '# Direction: '*)      h_dir=${line#'# Direction: '} ;;
+            '# Source: '*)         h_src=${line#'# Source: '} ;;
+            '# Destination: '*)    h_dest=${line#'# Destination: '} ;;
+            '# Created: '*)        created=${line#'# Created: '} ;;
+            '#'*)                  ;;
+            'exec >>"'*)
+                [[ "$line" == "exec >>\"$HOME/.local/share/sync-jobs/$name.log\" 2>&1" ]] \
+                    || { _import_why="a log path other than the standard one"; return 1; } ;;
+            'SERVER_USER="'*)      f_user=${line#'SERVER_USER="'}; f_user=${f_user%'"'} ;;
+            'SERVER_IP="'*)        f_ip=${line#'SERVER_IP="'}; f_ip=${f_ip%'"'} ;;
+            'echo "[$(date '*'] Starting sync: '*) ;;
+            'echo "[$(date '*'] Sync finished: '*) ;;
+            'rc=$?'|'exit $rc'|'exit $?') ;;
+            'rsync '*)             nrsync=$((nrsync + 1)); rline=$line ;;
+            'ssh -t '*'sudo mkdir -p '*|'sudo mkdir -p '*) ;;   # the old sudo prep of the destination
+            *rsync*)               first=${line%% *}; _import_why="rsync is run through another command ($first)"; return 1 ;;
+            *)                     _import_why="a line this tool did not write: ${line:0:40}"; return 1 ;;
+        esac
+    done < <(tr -d '\r' < "$sp")
+    (( inblock )) && { _import_why="an unclosed copy-mode block"; return 1; }
+    (( nrsync == 1 )) || { _import_why="$([[ $nrsync == 0 ]] && echo 'no rsync line' || echo 'more than one rsync line')"; return 1; }
+    [[ -n "$h_name" ]] || { _import_why="missing header: Sync job"; return 1; }
+    [[ -n "$h_dir" ]]  || { _import_why="missing header: Direction"; return 1; }
+    [[ -n "$h_src" ]]  || { _import_why="missing header: Source"; return 1; }
+    [[ -n "$h_dest" ]] || { _import_why="missing header: Destination"; return 1; }
+    [[ "$h_name" == "$name" ]] || { _import_why="the header names a different job ($h_name)"; return 1; }
+    [[ "$h_dir" == upload || "$h_dir" == download ]] || { _import_why="unknown direction '$h_dir'"; return 1; }
+    [[ "$mode" == append || "$mode" == mirror ]] || { _import_why="unknown MODE '$mode'"; return 1; }
+
+    _sync_tokenize "$rline" || { _import_why="unusual rsync line ($_tok_why)"; return 1; }
+    local -a ops=(); local t has_del=""
+    for t in "${_tok[@]:1}"; do
+        case $t in
+            '$DELFLAG') has_del=1 ;;
+            -avh|--progress|-s) ;;
+            -*) _import_why="unknown rsync flag $t"; return 1 ;;
+            *)  ops+=("$t") ;;
+        esac
+    done
+    (( ${#ops[@]} == 2 )) || { _import_why="the rsync line does not have exactly one source and one destination"; return 1; }
+    if [[ "$mode" == mirror ]]; then
+        [[ -n "$has_del" && "$delflag" == --delete ]] || { _import_why="the mode says mirror but the rsync line does not delete"; return 1; }
+    else
+        [[ -z "$delflag" ]] || { _import_why="the mode says append but DELFLAG deletes"; return 1; }
+    fi
+    # operands -> source, destination, copy mode; the remote side must be user@host:path
+    local o_src=${ops[0]} o_dst=${ops[1]} src dest cm host
+    if [[ "$h_dir" == upload ]]; then
+        host=${o_dst%%:*}; [[ "$o_dst" == *:* && "$host" == *@* ]] || { _import_why="the destination is not user@host:path"; return 1; }
+        dest=${o_dst#*:}; src=$o_src
+        [[ "$o_src" == */ ]] && cm=contents || cm=folder
+    else
+        host=${o_src%%:*}; [[ "$o_src" == *:* && "$host" == *@* ]] || { _import_why="the source is not user@host:path"; return 1; }
+        src=${o_src#*:}; dest=$o_dst
+        [[ "$src" == */ ]] && cm=contents || cm=folder
+    fi
+    if [[ -n "$f_user$f_ip" && "$host" != "$f_user@$f_ip" ]]; then _import_why="the rsync host ($host) differs from SERVER_USER@SERVER_IP in the script"; return 1; fi
+    src=${src%/}; dest=${dest%/}
+    [[ -n "$src" && -n "$dest" ]] || { _import_why="an empty source or destination"; return 1; }
+    [[ "${h_src%/}" == "$src" ]] || { _import_why="the header Source ($h_src) and the rsync line ($src) disagree"; return 1; }
+    local shown=$dest; [[ "$cm" == folder ]] && shown=$dest/${src##*/}
+    [[ "${h_dest%/}" == "$shown" ]] || { _import_why="the header Destination ($h_dest) and the rsync line ($shown) disagree"; return 1; }
+    if [[ "$mode" == mirror ]]; then
+        local want="local"; [[ "$h_dir" == download ]] && want=server
+        [[ "$guard" == "$want $src" ]] || { _import_why="the mirror guard does not match the source"; return 1; }
+    fi
+    # everything maps: write the record, keep the old script, then swap in the launcher
+    J_name=$name; J_direction=$h_dir; J_src=$src; J_dest=$dest; J_copy_mode=$cm; J_mode=$mode
+    if [[ "$h_dir" == upload ]]; then J_src_loc=local; J_dest_loc=server; else J_src_loc=server; J_dest_loc=local; fi
+    J_sched_kind=$kind; J_sched=$sched; J_created=${created:-converted}
+    local bak="$sp.bak" n=1
+    while [[ -e "$bak" ]]; do n=$((n + 1)); bak="$sp.bak$n"; done
+    _sync_rec_write || { _import_why="could not write the job record"; return 1; }
+    if ! cp -p "$sp" "$bak" || ! _sync_write_launcher "$name"; then
+        rm -f "$HOME/.local/share/sync-jobs/$name.job"
+        _import_why="could not write the launcher (old script untouched)"; return 1
+    fi
+    info "Converted '$name' to a launcher (old script kept as $bak)."
+}
+
+# Convert every scheduled job that still has an old script and no record. Called when
+# Status opens. Jobs that cannot be converted are left as they are; _sync_cannot[name]
+# holds why, for the Status row.
+_sync_import_all_legacy() {
+    declare -gA _sync_cannot=()
+    local i name
+    _sync_registry_load
+    for i in "${!_sync_jobs[@]}"; do
+        name=${_sync_jobs[i]}
+        [[ -f "$HOME/.local/share/sync-jobs/$name.job" || ! -f "$HOME/.local/bin/sync-$name.sh" ]] && continue
+        _sync_job_import_legacy "$name" "${_sync_job_types[i]}" "${_sync_job_scheds[i]}" || _sync_cannot[$name]=$_import_why
+    done
 }
 
 # Status cell for a copy mode, padded to 8: mirror = red (it deletes), append
@@ -5241,22 +7178,22 @@ _sync_mode_cell() {
     esac
 }
 
-# "last: ..." note for a Status row, coloured: ok green, skipped yellow, failed red.
-_sync_last_note() {  # job_name
+# The result text of a job (Status rows and Last runs, the one wording): ok green, skipped yellow, failed red.
+_sync_result_text() {  # job_name -> the coloured result text of its last run
     local kind when exitc
     IFS='|' read -r kind when exitc <<<"$(_sync_last_result "$HOME/.local/share/sync-jobs/$1.log")"
     case "$kind" in
-        ok)      echo -e "${GREEN}last: ok${NC}" ;;
-        skipped) echo -e "${YELLOW}last: skipped${exitc:+ ($exitc)}${NC}" ;;
-        fail)    echo -e "${RED}last: failed (exit ${exitc})${NC}" ;;
-        running) echo -e "${YELLOW}last: running?${NC}" ;;
-        *)       echo -e "${DIM}last: never${NC}" ;;
+        ok)      echo -e "${GREEN}✓ ok${NC}" ;;
+        vanished) echo -e "${GREEN}✓ ok (some files vanished)${NC}" ;;
+        skipped) echo -e "${YELLOW}⚠ skipped${exitc:+ ($exitc)}${NC}" ;;
+        fail)    echo -e "${RED}✗ failed (exit ${exitc})${NC}" ;;
+        running) echo -e "${YELLOW}? running?${NC}" ;;
+        *)       echo -e "${DIM}never${NC}" ;;
     esac
 }
-
-# Last result of a sync job from its log: "kind|when|exit", kind = ok | fail |
-# skipped (the mirror guard refused; the third field is its reason) | running
-# (started, no finish line) | never.
+# Last result of a sync job from its log: "kind|when|exit", kind = ok | vanished (ok,
+# rsync 24) | fail | skipped (the mirror guard or the wipe cap refused; the third field
+# is its reason) | running (started, no finish line) | never.
 _sync_last_result() {  # log_path
     local l when exitc
     [[ -f "$1" ]] || { echo "never||"; return 0; }
@@ -5266,62 +7203,75 @@ _sync_last_result() {  # log_path
         echo "running|${when}|"; return 0
     fi
     if [[ "$l" == *": SKIPPED "* ]]; then
-        exitc=$(sed -n 's/.*: SKIPPED [^ ]* - \(.*\) (mirror refused.*/\1/p' <<<"$l")
+        exitc=${l#*: SKIPPED }; exitc=${exitc#* - }            # the reason, without the job name
+        exitc=${exitc% (mirror refused, nothing deleted)}; exitc=${exitc%, nothing deleted}; exitc=${exitc%, nothing written}
         echo "skipped|${l:0:16}|${exitc}"; return 0
     fi
     when=$(grep -oP '\[\K[^\]]+' <<<"$l" | cut -c1-16) || when="?"
     exitc=$(grep -oP 'exit \K[0-9]+' <<<"$l") || exitc=""
-    if [[ "$exitc" == 0 ]]; then echo "ok|${when}|0"; else echo "fail|${when}|${exitc}"; fi
+    if [[ "$exitc" == 0 && "$l" == *"some files vanished"* ]]; then echo "vanished|${when}|0"
+    elif [[ "$exitc" == 0 ]]; then echo "ok|${when}|0"
+    else echo "fail|${when}|${exitc}"; fi
 }
 
 # 14 → 3 → Change copy mode.
 _sync_change_mode() {  # job_name
-    local job=$1 sp="$HOME/.local/bin/sync-$1.sh" dir loc src dest rline
-    if [[ ! -f "$sp" ]]; then fail "Script not found: $sp"; return 1; fi
+    local job=$1
+    if ! _sync_rec_load "$job"; then
+        fail "'$job' has no job record (an old script that could not be converted - see Status). Copy mode not changed."
+        return 1
+    fi
     echo ""
-    info "Current copy mode: $(_sync_job_mode "$sp")"
+    info "Current copy mode: $J_mode"
     _mirror_ask
     if [[ "$sync_mode" == mirror ]]; then
-        dir=$(_sync_job_field "$sp" Direction)
-        src=$(_sync_job_field "$sp" Source)
-        dest=$(_sync_job_field "$sp" Destination)
-        [[ "$dir" == download ]] && loc=server || loc=local
-        rline=$(grep -m1 '^rsync ' "$sp") || rline=""
-        if [[ -z "$rline" ]]; then fail "No rsync line in $sp - mode not changed."; return 1; fi
-        _mirror_preview "$loc" "$src" "$dest" "$(_mirror_dry_cmd "${rline/ \$DELFLAG/}")" save || return 2
+        _sync_job_operands
+        _mirror_preview "$J_src_loc" "$J_src" "$_sj_shown" "$(_mirror_dry_cmd "$_sj_cmd")" save "$J_dest_loc" "$_sj_root" || return 3
     fi
-    _sync_job_set_mode "$sp" "$sync_mode" || return 1
+    J_mode=$sync_mode
+    _sync_rec_write || return 1
     ok "'${job}' is now ${sync_mode}."
 }
-
-_sync_execute_or_schedule() {
-    local sync_direction="$1"
-    local src_path="$2"
-    local dest_path="$3"
-    local rsync_cmd="$4"        # append-form: "rsync -avh --progress ..."
-    local pre_cmd="$5"
-    local mode="${6:-append}"   # append | mirror (from _mirror_ask)
-    local src_loc="${7:-local}" # where src_path lives: local | server
-    local dry_cmd="" run_cmd="$rsync_cmd"
-    if [[ "$mode" == mirror ]]; then
-        dry_cmd=$(_mirror_dry_cmd "$rsync_cmd")
-        run_cmd=$(_rsync_with "$rsync_cmd" --delete)
+# Make the destination folder before a job's first run, as the user at the keyboard:
+# sudo is fine here (it asks), unlike in the unattended run, which only does mkdir -p.
+# A failure is only a warning: the run reports what is really wrong.
+_sync_prepare_dest() {  # uses the loaded J_* record and _sj_shown
+    if [[ "$J_direction" == upload ]]; then
+        ssh -t "$SERVER_USER@$SERVER_IP" "sudo mkdir -p $(_shq "$_sj_shown") && sudo chown $(_shq "$SERVER_USER:$SERVER_USER") $(_shq "$_sj_shown")" \
+            || warn "Could not prepare $_sj_shown on the server as root."
+    else
+        sudo mkdir -p "$_sj_shown" || warn "Could not prepare $_sj_shown."
     fi
+}
+
+# Run a sync once now, or schedule it as a recurring job.
+#   direction upload|download, src = the picked source path, dest = the picked
+#   destination folder, copy_mode folder|contents, mode append|mirror (from _mirror_ask).
+_sync_execute_or_schedule() {
+    local direction="$1" src="$2" dest="$3" copy_mode="$4" mode="${5:-append}"
+    J_name=""; J_direction=$direction; J_src=$src; J_dest=$dest; J_copy_mode=$copy_mode; J_mode=$mode
+    J_sched_kind=""; J_sched=""; J_created=$(date '+%Y-%m-%d %H:%M')
+    if [[ "$direction" == upload ]]; then J_src_loc=local; J_dest_loc=server; else J_src_loc=server; J_dest_loc=local; fi
+    _sync_job_operands
+    local dry_cmd=""
+    [[ "$mode" == mirror ]] && dry_cmd=$(_mirror_dry_cmd "$_sj_cmd")
 
     echo ""
     echo -e "  ${BOLD}1)${NC} Run now"
     echo -e "  ${BOLD}2)${NC} Schedule as recurring job"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [1/2/0]: " action
+    local action; _menu_choice action "  Choice [1/2/0]: " '[12]' || return 2
     case $action in
-        0) return 2 ;;
         1)
             if [[ "$mode" == mirror ]]; then
-                _mirror_preview "$src_loc" "$src_path" "$dest_path" "$dry_cmd" copy || return 2
+                _mirror_preview "$J_src_loc" "$src" "$_sj_shown" "$dry_cmd" copy "$J_dest_loc" "$_sj_root" || return 3
+                # Run now has no summary box: the deletion question is the one question.
+                (( _mirror_n > 0 )) && { _mirror_delete_q copy || return 3; }
             fi
-            [[ -n "$pre_cmd" ]] && bash -c "$pre_cmd"
-            bash -c "$run_cmd" || { fail "Sync failed."; return 1; }
+            _sync_prepare_dest
+            J_name=${src%/}; J_name=${J_name##*/}
+            _sync_job_go nocap || { fail "Sync failed."; return 1; }
             echo ""
             if [[ "$mode" == mirror ]]; then
                 ok "Mirror complete - ${_mirror_n} deleted, destination matches source."
@@ -5330,50 +7280,34 @@ _sync_execute_or_schedule() {
             fi
             ;;
         2)
-            local sched_out sched_kind sched_spec
-            sched_out=$(_sync_pick_schedule) || return 1
+            local sched_out sched_kind sched_spec job_name reason
+            sched_out=$(_sync_pick_schedule) || return $?
             sched_kind="${sched_out%% *}"
             sched_spec="${sched_out#* }"
 
             local default_name
-            default_name=$(basename "$src_path" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
-            read -p "  Name for this job [${default_name}, q=back]: " job_name
-            [[ "$job_name" == "q" ]] && return
-            job_name="${job_name:-$default_name}"
-            job_name=$(echo "$job_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+            default_name=$(_sync_default_name "$src")
+            while :; do
+                read -p "  Name for this job [${default_name}, q=back]: " job_name || return 1
+                [[ "$job_name" == "q" ]] && return 3
+                job_name="${job_name:-$default_name}"
+                job_name=${job_name,,}; job_name=${job_name// /-}
+                if ! reason=$(_sync_valid_name "$job_name"); then fail "$reason"; continue; fi
+                if [[ -e "$HOME/.local/bin/sync-${job_name}.sh" || -e "$HOME/.local/share/sync-jobs/${job_name}.job" ]]; then
+                    fail "A job named '${job_name}' already exists - pick another name (or delete it first)."; continue
+                fi
+                break
+            done
 
             if [[ "$mode" == mirror ]]; then
-                _mirror_preview "$src_loc" "$src_path" "$dest_path" "$dry_cmd" save || return 2
+                _mirror_preview "$J_src_loc" "$src" "$_sj_shown" "$dry_cmd" save "$J_dest_loc" "$_sj_root" || return 3
             fi
 
-            local script_dir="$HOME/.local/bin"
-            local log_dir="$HOME/.local/share/sync-jobs"
-            mkdir -p "$script_dir" "$log_dir"
-
-            local script_path="$script_dir/sync-${job_name}.sh"
-            local log_path="$log_dir/${job_name}.log"
-            cat > "$script_path" <<SYNCSCRIPT
-#!/bin/bash
-# Sync job: ${job_name}
-# Direction: ${sync_direction}
-# Source: ${src_path}
-# Destination: ${dest_path}
-# Created: $(date '+%Y-%m-%d %H:%M')
-exec >>"${log_path}" 2>&1
-
-SERVER_USER="$SERVER_USER"
-SERVER_IP="$SERVER_IP"
-
-$(_sync_mirror_block "$mode" "$src_loc" "$src_path" "$job_name")
-
-echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Starting sync: ${job_name}"
-${pre_cmd:+$pre_cmd}
-$(_rsync_with "$rsync_cmd" '$DELFLAG')
-rc=\$?
-echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Sync finished: ${job_name} (exit \$rc)"
-exit \$rc
-SYNCSCRIPT
-            chmod +x "$script_path"
+            local script_path="$HOME/.local/bin/sync-${job_name}.sh"
+            local log_path="$HOME/.local/share/sync-jobs/${job_name}.log"
+            J_name=$job_name; J_sched_kind=$sched_kind; J_sched=$sched_spec
+            _sync_rec_write || return 1
+            _sync_write_launcher "$job_name" || { fail "Could not write the launcher $script_path."; return 1; }
 
             if [[ "$sched_kind" == "timer" ]]; then
                 _sync_install_timer "$job_name" "$script_path" "$sched_spec"
@@ -5391,17 +7325,47 @@ SYNCSCRIPT
             fi
             echo ""
             info "Running once now to verify..."
-            [[ -n "$pre_cmd" ]] && bash -c "$pre_cmd"
-            bash -c "$run_cmd" || { fail "Sync failed on initial run."; return 1; }
+            _sync_prepare_dest
+            local run_rc=0
+            _sync_job_run "$job_name" nocap 2>&1 | tee -a "$log_path"; run_rc=${PIPESTATUS[0]}
+            (( run_rc == 0 )) || { fail "Sync failed on initial run."; return 1; }
             echo ""
             ok "Initial sync complete. Job scheduled."
             ;;
-        *)
-            fail "Invalid choice."
-            return 1
-            ;;
     esac
 }
+
+# One readable schedule format for every Status table: "daily 03:00" / "weekly Sun 03:00".
+# Takes a 5-field cron expression or a systemd OnCalendar spec; anything else (every 15 min,
+# odd specs) falls back to _cron_to_english / the raw text.
+_sched_text() {  # spec
+    local spec=$1 dow="" t="" d
+    local -a f; read -ra f <<<"$spec"
+    if (( ${#f[@]} == 5 )); then
+        if [[ "${f[0]}" =~ ^[0-9]+$ && "${f[1]}" =~ ^[0-9]+$ && "${f[2]}${f[3]}" == "**" ]]; then
+            t=$(printf '%02d:%02d' "$((10#${f[1]}))" "$((10#${f[0]}))")   # 10#: a cron field like 08 is not octal
+            case "${f[4]}" in
+                \*) echo "daily $t"; return ;;
+                [0-7]) d=(Sun Mon Tue Wed Thu Fri Sat Sun); echo "weekly ${d[${f[4]}]} $t"; return ;;
+            esac
+        fi
+        _cron_to_english "$spec"; return
+    fi
+    case "$spec" in
+        daily)  echo "daily 00:00"; return ;;
+        weekly) echo "weekly Mon 00:00"; return ;;
+        Mon|Tue|Wed|Thu|Fri|Sat|Sun) echo "weekly $spec 00:00"; return ;;
+    esac
+    [[ "${f[0]:-}" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)$ ]] && { dow=${f[0]}; f=("${f[@]:1}"); }
+    if [[ "${f[0]:-}" == "*-*-*" && "${f[1]:-}" =~ ^([0-9]{2}):([0-9]{2})(:00)?$ ]]; then
+        t="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+        [[ -n "$dow" ]] && echo "weekly $dow $t" || echo "daily $t"; return
+    fi
+    echo "$spec"
+}
+
+# A log timestamp as "YYYY-MM-DD HH:MM" (the one date format of Status); the raw text when unreadable.
+_when_short() { date -d "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$1"; }
 
 # Translate a 5-field cron expression into short plain English.
 _cron_to_english() {
@@ -5470,7 +7434,8 @@ _cron_to_english() {
 # Prompt the user for a schedule. Echoes one of the following to stdout:
 #   cron <5-field expression>
 #   timer <OnCalendar spec>         (jitter is always 6h, applied at install)
-# All UI goes to stderr so callers can capture the result cleanly.
+# All UI goes to stderr so callers can capture the result cleanly. Returns 2 when the
+# user backs out of a menu (callers pass it on), 1 on a failure.
 _sync_pick_schedule() {
     {
         echo ""
@@ -5485,8 +7450,7 @@ _sync_pick_schedule() {
         echo ""
     } >&2
     local sched_choice schedule
-    read -p "  Schedule [0-5]: " sched_choice >&2
-    [[ -z "$sched_choice" || "$sched_choice" == "0" ]] && return 1
+    _menu_choice sched_choice "  Schedule [0-5]: " '[1-5]' || return 2
     case $sched_choice in
         1) echo "cron 0 * * * *"; return ;;
         2) echo "cron 0 */6 * * *"; return ;;
@@ -5503,13 +7467,11 @@ _sync_pick_schedule() {
                 echo ""
             } >&2
             local day_choice oncal
-            read -p "  Day [0-3]: " day_choice >&2
-            [[ -z "$day_choice" || "$day_choice" == "0" ]] && return 1
+            _menu_choice day_choice "  Day [0-3]: " '[1-3]' || return 2
             case $day_choice in
                 1) oncal="Sat" ;;
                 2) oncal="Sun" ;;
                 3) oncal="weekly" ;;
-                *) fail "Invalid choice." >&2; return 1 ;;
             esac
             echo "timer ${oncal}"
             return
@@ -5553,7 +7515,6 @@ _sync_pick_schedule() {
                 info "Try again:" >&2
             done
             ;;
-        *) fail "Invalid choice." >&2; return 1 ;;
     esac
     echo "cron $schedule"
 }
@@ -5609,7 +7570,7 @@ _sync_edit_job() {
     echo -e "  ${BOLD}Edit a sync job${NC}"
     echo ""
 
-    if ! _sync_list_jobs "all"; then
+    if ! _sync_list_jobs; then
         info "No sync jobs to edit."
         return
     fi
@@ -5617,29 +7578,27 @@ _sync_edit_job() {
     echo ""
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Pick a job [number]: " pick
-    [[ -z "$pick" || "$pick" == "0" ]] && return
-    if [[ ! "$pick" =~ ^[0-9]+$ ]] || (( pick < 1 || pick > ${#_sync_jobs[@]} )); then
+    local pick
+    while :; do
+        _menu_choice pick "  Pick a job [number]: " '[0-9]+' || return 2
+        (( pick >= 1 && pick <= ${#_sync_jobs[@]} )) && break
         fail "Invalid choice."
-        return
-    fi
+    done
 
-    local job_name="${_sync_jobs[$((pick-1))]}"
-    local old_line="${_sync_job_lines[$((pick-1))]}"
-    local job_type="${_sync_job_types[$((pick-1))]}"
-    local is_paused=false sched human
+    local i=$((pick-1))
+    local job_name="${_sync_jobs[i]}"
+    local old_line="${_sync_job_lines[i]}"
+    local job_type="${_sync_job_types[i]}"
+    local sched="${_sync_job_scheds[i]}" is_paused=false human
+    [[ -n "${_sync_job_paused[i]}" ]] && is_paused=true
     if [[ "$job_type" == "cron" ]]; then
-        echo "$old_line" | grep -q "^#PAUSED#" && is_paused=true
-        sched=$(echo "$old_line" | sed 's/^#PAUSED#//' | awk '{print $1,$2,$3,$4,$5}')
         human=$(_cron_to_english "$sched")
     else
-        [[ "$(systemctl --user is-enabled "sync-${job_name}.timer" 2>/dev/null)" != "enabled" ]] && is_paused=true
-        sched="$old_line"
         human="weekly (${sched}), catches missed runs"
     fi
 
     echo ""
-    echo -e "  ${BOLD}${job_name}${NC}  [${sched}] — ${human}  ${DIM}(${job_type})${NC}$($is_paused && echo " ${YELLOW}(paused)${NC}")  $(_sync_mode_cell "$(_sync_job_mode "$HOME/.local/bin/sync-${job_name}.sh")")"
+    echo -e "  ${BOLD}${job_name}${NC}  [${sched}] — ${human}  ${DIM}(${job_type})${NC}$($is_paused && echo " ${YELLOW}(paused)${NC}")  $(_sync_mode_cell "$(_sync_rec_mode "$job_name")")"
     echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "    ${BOLD}1)${NC} Change schedule"
     if $is_paused; then
@@ -5653,14 +7612,14 @@ _sync_edit_job() {
     echo -e "    ${BOLD}6)${NC} Change copy mode"
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [0-6]: " action
+    local action; _menu_choice action "  Choice [0-6]: " '[1-6]' || return 2
     case $action in
         1) _sync_change_schedule "$job_name" "$old_line" "$job_type" ;;
         2)
             if [[ "$job_type" == "cron" ]]; then
                 local new_line
                 if $is_paused; then
-                    new_line=$(echo "$old_line" | sed 's/^#PAUSED#//')
+                    new_line=${old_line#'#PAUSED#'}
                     _cron_replace_line "$old_line" "$new_line" || return 1
                     ok "Resumed '${job_name}'"
                 else
@@ -5692,6 +7651,7 @@ _sync_edit_job() {
                 bash "$script_path" || { fail "Sync job failed."; return; }
             fi
             ok "'${job_name}' completed."
+            echo -e "  $(_sync_result_text "$job_name")"
             ;;
         4)
             local log_path="$HOME/.local/share/sync-jobs/${job_name}.log"
@@ -5711,76 +7671,47 @@ _sync_edit_job() {
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             tail -n 30 "$log_path" | sed 's/^/  /'
             ;;
-        5)
-            echo ""
-            _confirm_delete "sync-${job_name}" || return 0
-            if [[ "$job_type" == "cron" ]]; then
-                _cron_remove_line "$old_line" || return 1
-            else
-                _sync_remove_timer "$job_name"
-            fi
-            local script_path="$HOME/.local/bin/sync-${job_name}.sh"
-            local log_path="$HOME/.local/share/sync-jobs/${job_name}.log"
-            rm -f "$script_path" "$log_path"
-            ok "Deleted '${job_name}'"
-            ;;
+        5) _sync_job_delete "$job_name" "$job_type" "$old_line" ;;
         6) _sync_change_mode "$job_name" ;;
-        0) return ;;
-        *) fail "Invalid choice." ;;
     esac
 }
 
+# Keep the job's record in step with a schedule change (an unconverted old job has none).
+_sync_rec_set_schedule() {  # name kind spec
+    _sync_rec_load "$1" || return 0
+    J_sched_kind=$2; J_sched=$3
+    _sync_rec_write
+}
+
 _sync_change_schedule() {
-    local job_name="$1"
-    local old_line="$2"
-    local old_type="$3"
-    local sched_out sched_kind sched_spec
-    sched_out=$(_sync_pick_schedule) || return 1
+    local job_name="$1" old_line="$2" old_type="$3"
+    local sched_out sched_kind sched_spec msg
+    sched_out=$(_sync_pick_schedule) || return $?
     sched_kind="${sched_out%% *}"
     sched_spec="${sched_out#* }"
 
     local script_path="$HOME/.local/bin/sync-${job_name}.sh"
 
-    # If the job type is changing (cron ↔ timer), tear down the old side
-    # before installing the new one.
-    if [[ "$old_type" == "cron" && "$sched_kind" == "timer" ]]; then
-        _cron_remove_line "$old_line" || return 1
+    if [[ "$sched_kind" == "timer" ]]; then
+        # cron → timer tears the cron line down first; timer → timer just reinstalls.
+        if [[ "$old_type" == "cron" ]]; then _cron_remove_line "$old_line" || return 1; fi
         _sync_install_timer "$job_name" "$script_path" "$sched_spec"
-        ok "Schedule updated for '${job_name}' → timer (${sched_spec})"
-        return
-    fi
-    if [[ "$old_type" == "timer" && "$sched_kind" == "cron" ]]; then
+        msg="timer (${sched_spec})"
+    elif [[ "$old_type" == "timer" ]]; then
         _sync_remove_timer "$job_name"
         _cron_add_sync "$job_name" "$sched_spec" "$script_path" || return 1
-        local human; human=$(_cron_to_english "$sched_spec")
-        ok "Schedule updated for '${job_name}' → ${human}"
-        return
-    fi
-
-    if [[ "$sched_kind" == "timer" ]]; then
-        # Same-type rewrite: just reinstall the timer with the new OnCalendar.
-        _sync_install_timer "$job_name" "$script_path" "$sched_spec"
-        ok "Schedule updated for '${job_name}' → timer (${sched_spec})"
-        return
-    fi
-
-    # Cron → cron: preserve #PAUSED# prefix and the script path field.
-    local prefix="" rest
-    if echo "$old_line" | grep -q "^#PAUSED#"; then
-        prefix="#PAUSED#"
-        rest=$(echo "$old_line" | sed 's/^#PAUSED#//' | awk '{for(i=6;i<=NF;i++) printf "%s%s", $i, (i<NF?" ":"")}')
+        msg=$(_cron_to_english "$sched_spec")
     else
-        rest=$(echo "$old_line" | awk '{for(i=6;i<=NF;i++) printf "%s%s", $i, (i<NF?" ":"")}')
+        # Cron → cron: preserve the #PAUSED# prefix and the command field.
+        _sync_cron_split "$old_line"
+        local prefix="" rest=$_cs_cmd
+        [[ -n "$_cs_paused" ]] && prefix="#PAUSED#"
+        _cron_replace_line "$old_line" "${prefix}${sched_spec} ${rest}" || return 1
+        msg=$(_cron_to_english "$sched_spec")
     fi
-
-    local new_line="${prefix}${sched_spec} ${rest}"
-    _cron_replace_line "$old_line" "$new_line" || return 1
-
-    local human
-    human=$(_cron_to_english "$sched_spec")
-    ok "Schedule updated for '${job_name}' → ${human}"
+    _sync_rec_set_schedule "$job_name" "$sched_kind" "$sched_spec" || return 1
+    ok "Schedule updated for '${job_name}' → ${msg}"
 }
-
 _sync_show_status() {
     # Fetch server-side crons FIRST (may prompt for sudo password) so the
     # password prompt appears before any table rendering.
@@ -5816,12 +7747,13 @@ _sync_show_status() {
         [[ -e /usr/local/bin/disk-check.sh ]]    && echo disk-check  # root 0700: -e, not -x
         true
     ' 2>/dev/null) || server_scripts=""
-    # immich-backup migrated from cron to systemd timer (federver → 14 → 6).
+    # immich-backup migrated from cron to systemd timer (federver → 16 → 5).
     # If the timer is present, prefer its OnCalendar over any legacy cron line.
     # Read OnCalendar via `systemctl cat` — `systemctl show -p OnCalendar` is
     # always empty (it isn't a show property), which is why this used to blank.
     server_timer_oncal=$(ssh "$SERVER_USER@$SERVER_IP" 'systemctl cat immich-backup.timer 2>/dev/null | sed -n "s/^OnCalendar=//p" | head -1') || server_timer_oncal=""
 
+    _sync_import_all_legacy
     echo ""
     echo -e "  ${BOLD}Scheduled tasks${NC}"
     echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
@@ -5831,7 +7763,7 @@ _sync_show_status() {
     # Render immich-backup from systemd timer if available, else fall back
     # to the legacy cron line.
     if [[ -n "$server_timer_oncal" ]]; then
-        printf "  %-20s %-18s %-16s %-10s %-8s %s\n" "immich-backup" "$server_timer_oncal" "systemd" "backup" "append" "(14 → 6)"
+        printf "  %-20s %-18s %-16s %-10s %-8s %s\n" "immich-backup" "$(_sched_text "$server_timer_oncal")" "timer" "backup" "append" "(14 → 6)"
     fi
     if [[ -n "$server_crons" ]]; then
         echo "$server_crons" | while IFS= read -r line; do
@@ -5839,13 +7771,13 @@ _sync_show_status() {
             if echo "$line" | grep -q "immich-backup" && [[ -z "$server_timer_oncal" ]]; then
                 local sched when
                 sched=$(echo "$line" | awk '{print $1,$2,$3,$4,$5}')
-                when=$(_cron_to_english "$sched")
-                printf "  %-20s %-18s %-16s %-10s %-8s %s\n" "immich-backup" "$sched" "$when" "backup" "append" "(14 → 6, legacy cron)"
+                when=cron
+                printf "  %-20s %-18s %-16s %-10s %-8s %s\n" "immich-backup" "$(_sched_text "$sched")" "$when" "backup" "append" "(14 → 6, legacy cron)"
             elif echo "$line" | grep -q "disk-check"; then
                 local sched when
                 sched=$(echo "$line" | awk '{print $1,$2,$3,$4,$5}')
-                when=$(_cron_to_english "$sched")
-                printf "  %-20s %-18s %-16s %-10s %-8s %s\n" "disk-check" "$sched" "$when" "monitor" "-" "(14 → 7)"
+                when=cron
+                printf "  %-20s %-18s %-16s %-10s %-8s %s\n" "disk-check" "$(_sched_text "$sched")" "$when" "monitor" "-" "(14 → 7)"
             fi
         done
     fi
@@ -5859,7 +7791,7 @@ _sync_show_status() {
         else
             grep -q "disk-check" <<<"$server_crons" && continue
         fi
-        local _hint="14 → 7"; [[ "$_n" == immich-backup ]] && _hint="14 → 6"
+        local _hint="16 → 2"; [[ "$_n" == immich-backup ]] && _hint="16 → 5"
         if $cron_known; then
             echo -e "  ${YELLOW}$(printf '%-20s %-18s' "$_n" "not scheduled")${NC} reinstall via $_hint"
         else
@@ -5867,72 +7799,28 @@ _sync_show_status() {
         fi
     done
 
-    # Laptop-side sync crons
-    local laptop_crons
-    laptop_crons=$(crontab -l 2>/dev/null) || laptop_crons=""
-
-    if [[ -n "$laptop_crons" ]]; then
-        echo "$laptop_crons" | while IFS= read -r line; do
-            if echo "$line" | grep -q "sync-.*\.sh"; then
-                local sched name direction status
-                sched=$(echo "$line" | awk '{print $1,$2,$3,$4,$5}')
-                name=$(echo "$line" | grep -oP 'sync-\K[^.]+(?=\.sh)')
-                local script_path
-                script_path=$(echo "$line" | grep -oP '/[^ ]*sync-[^ ]*\.sh')
-                direction="sync"
-                if [[ -f "$script_path" ]]; then
-                    direction=$(grep '^# Direction:' "$script_path" 2>/dev/null | sed 's/# Direction: //')
-                    [[ -z "$direction" ]] && direction="sync"
-                fi
-                status=""
-                if echo "$line" | grep -q "^#PAUSED#"; then
-                    status="${YELLOW}(paused)${NC}"
-                    sched=$(echo "$line" | sed 's/^#PAUSED#//' | awk '{print $1,$2,$3,$4,$5}')
-                    name=$(echo "$line" | sed 's/^#PAUSED#//' | grep -oP 'sync-\K[^.]+(?=\.sh)')
-                    script_path=$(echo "$line" | sed 's/^#PAUSED#//' | grep -oP '/[^ ]*sync-[^ ]*\.sh')
-                    if [[ -f "$script_path" ]]; then
-                        direction=$(grep '^# Direction:' "$script_path" 2>/dev/null | sed 's/# Direction: //')
-                        [[ -z "$direction" ]] && direction="sync"
-                    fi
-                fi
-                local when
-                when=$(_cron_to_english "$sched")
-                printf "  %-20s %-18s %-16s %-10s " "$name" "$sched" "$when" "$direction"
-                echo -e "$(_sync_mode_cell "$(_sync_job_mode "$script_path")") $(_sync_last_note "$name") $status"
-            fi
-        done
-    fi
-
-    # Laptop-side sync timers (systemd --user)
-    local unit_dir="$HOME/.config/systemd/user" has_timer=false
-    if [[ -d "$unit_dir" ]]; then
-        local timer_file
-        for timer_file in "$unit_dir"/sync-*.timer; do
-            [[ -f "$timer_file" ]] || continue
-            has_timer=true
-            local tname oncal status script_path direction
-            tname=$(basename "$timer_file" .timer); tname="${tname#sync-}"
-            oncal=$(awk -F= '/^OnCalendar=/{print $2; exit}' "$timer_file")
-            status=""
-            [[ "$(systemctl --user is-enabled "sync-${tname}.timer" 2>/dev/null)" != "enabled" ]] && status="${YELLOW}(paused)${NC}"
-            script_path="$HOME/.local/bin/sync-${tname}.sh"
-            direction="sync"
-            if [[ -f "$script_path" ]]; then
-                direction=$(grep '^# Direction:' "$script_path" 2>/dev/null | sed 's/# Direction: //')
-                [[ -z "$direction" ]] && direction="sync"
-            fi
-            printf "  %-20s %-18s %-16s %-10s " "$tname" "$oncal" "weekly" "$direction"
-            echo -e "$(_sync_mode_cell "$(_sync_job_mode "$script_path")") $(_sync_last_note "$tname") ${status:-${DIM}timer${NC}}"
-        done
-    fi
+    # Laptop-side sync jobs: cron lines and systemd --user timers, one registry
+    local i name sched when direction mode tag script_path
+    _sync_registry_load
+    for i in "${!_sync_jobs[@]}"; do
+        name=${_sync_jobs[i]}; sched=${_sync_job_scheds[i]}
+        script_path="$HOME/.local/bin/sync-${name}.sh"
+        if _sync_rec_load "$name"; then direction=$J_direction; mode=$J_mode; else direction=sync; mode=-; fi
+        when=${_sync_job_types[i]}; tag=""   # cron | timer: the mechanism, in When; Schedule is the readable time
+        [[ -n "${_sync_job_paused[i]}" ]] && tag="${YELLOW}(paused)${NC}"
+        printf "  %-20s %-18s %-16s %-10s " "$name" "$(_sched_text "$sched")" "$when" "$direction"
+        echo -e "$(_sync_mode_cell "$mode") $(_sync_result_text "$name") $tag"
+        if [[ -n "${_sync_cannot[$name]+x}" ]]; then
+            echo -e "  ${YELLOW}  cannot convert: ${_sync_cannot[$name]}${NC} ${DIM}($script_path)${NC}"
+        fi
+    done
 
     # Check outside subshells (pipe subshells can't propagate state)
     local has_server=false has_laptop=false
     [[ -n "$server_timer_oncal" ]] && has_server=true
     [[ -n "$server_crons" ]] && echo "$server_crons" | grep -qE "immich-backup|disk-check" && has_server=true
     [[ -n "$server_scripts" ]] && has_server=true
-    [[ -n "$laptop_crons" ]] && echo "$laptop_crons" | grep -q "sync-.*\.sh" && has_laptop=true
-    $has_timer && has_laptop=true
+    (( ${#_sync_jobs[@]} > 0 )) && has_laptop=true
     if [[ "$has_server" == "false" && "$has_laptop" == "false" ]]; then
         echo ""
         info "No scheduled tasks found."
@@ -5942,8 +7830,8 @@ _sync_show_status() {
 
     # ── Last runs ──
     # Server jobs: one SSH call (sudo cached above) reads mtime + last line of
-    # each known log. Laptop jobs: parse the "Sync finished" marker the script
-    # emits at exit (see _sync_show_paths/sync script template).
+    # each known log. Laptop jobs: parse the "Sync finished" / SKIPPED lines a job's
+    # run writes (see _sync_job_go, _sync_last_result).
     local server_runs=""
     if [[ "$has_server" == "true" ]]; then
         # Logs are root-owned but mode 644 (default cron-redirect umask), so
@@ -5986,7 +7874,7 @@ _sync_show_status() {
                 # alert-only log. Missing = old script not yet reinstalled.
                 if [[ "$when" == "never" ]]; then
                     when="—"
-                    status="${DIM}no run recorded (reinstall via 14 → 7)${NC}"
+                    status="${DIM}no run recorded (reinstall via 16 → 6)${NC}"
                 elif [[ "$age" =~ ^-?[0-9]+$ ]] && (( age > 720 )); then
                     # Cron runs every 5 min; >12 min old means it stopped running.
                     status="${YELLOW}⚠ stale (last ${when})${NC}"
@@ -6019,134 +7907,90 @@ _sync_show_status() {
         local logf
         for logf in "$log_dir"/*.log; do
             [[ -f "$logf" ]] || continue
-            local jname when status kind exitc
+            local jname when kind exitc
             jname=$(basename "$logf" .log)
             IFS='|' read -r kind when exitc <<<"$(_sync_last_result "$logf")"
-            case "$kind" in
-                ok)      status="${GREEN}✓ ok${NC}" ;;
-                skipped) status="${YELLOW}last: skipped${exitc:+ ($exitc)}${NC}" ;;
-                fail)    status="${RED}✗ exit ${exitc}${NC}" ;;
-                *)       status="${YELLOW}running?${NC}" ;;
-            esac
             printf "  %-20s %-20s " "$jname" "$when"
-            echo -e "$status"
+            echo -e "$(_sync_result_text "$jname")"
         done
     fi
 
     echo ""
 }
 
-_sync_list_jobs() {
-    local filter="$1"  # "active", "paused", or "all"
-    local laptop_crons
-    laptop_crons=$(crontab -l 2>/dev/null) || laptop_crons=""
+# One crontab line split into _cs_paused ("1" for a #PAUSED# line), _cs_sched (its five
+# schedule fields) and _cs_cmd (what it runs). The only place the #PAUSED# convention
+# and the field layout are read; the registry and Change schedule both use it.
+_sync_cron_split() {  # line
+    local l=$1
+    _cs_paused=""
+    if [[ "$l" == '#PAUSED#'* ]]; then _cs_paused=1; l=${l#'#PAUSED#'}; fi
+    _cs_sched=""; _cs_cmd=""
+    [[ "$l" == '#'* ]] && return 0
+    local a b c d e rest
+    read -r a b c d e rest <<<"$l"
+    _cs_sched="$a $b $c $d $e"; _cs_cmd=$rest
+}
 
-    _sync_jobs=()
-    _sync_job_lines=()
-    _sync_job_types=()     # "cron" | "timer"
-    local i=1
-
-    # Cron-backed jobs
+# Every laptop sync job (cron lines that run a sync-<name>.sh, plus systemd --user
+# timers sync-<name>.timer) into parallel arrays, in list order: _sync_jobs (name),
+# _sync_job_types (cron|timer), _sync_job_scheds (5 cron fields | OnCalendar spec),
+# _sync_job_paused ("1" or ""), _sync_job_lines (the raw cron line | the OnCalendar
+# spec). The name is the launcher's basename between "sync-" and ".sh" (parameter
+# expansion, so a dot in a name is fine). List, Edit, Delete and Status read this.
+_sync_registry_load() {
+    _sync_jobs=(); _sync_job_types=(); _sync_job_scheds=(); _sync_job_paused=(); _sync_job_lines=()
+    local line base name unit_dir="$HOME/.config/systemd/user" tf oncal
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        case "$filter" in
-            active)
-                echo "$line" | grep -q "^#PAUSED#" && continue
-                echo "$line" | grep -q "sync-.*\.sh" || continue
-                ;;
-            paused)
-                echo "$line" | grep -q "^#PAUSED#" || continue
-                echo "$line" | grep -q "sync-.*\.sh" || continue
-                ;;
-            all)
-                echo "$line" | grep -q "sync-.*\.sh" || { echo "$line" | sed 's/^#PAUSED#//' | grep -q "sync-.*\.sh" || continue; }
-                ;;
-        esac
-
-        local clean_line name sched status_tag
-        clean_line=$(echo "$line" | sed 's/^#PAUSED#//')
-        name=$(echo "$clean_line" | grep -oP 'sync-\K[^.]+(?=\.sh)')
-        sched=$(echo "$clean_line" | awk '{print $1,$2,$3,$4,$5}')
-        status_tag=""
-        echo "$line" | grep -q "^#PAUSED#" && status_tag=" ${YELLOW}(paused)${NC}"
-
-        echo -e "    ${BOLD}${i})${NC} ${name}  [${sched}]  ${DIM}cron${NC}${status_tag}"
-        _sync_jobs+=("$name")
-        _sync_job_lines+=("$line")
-        _sync_job_types+=("cron")
-        ((i++))
-    done <<< "$laptop_crons"
-
-    # Timer-backed jobs
-    local unit_dir="$HOME/.config/systemd/user"
+        _sync_cron_split "$line"
+        [[ "$_cs_cmd" == */sync-*.sh ]] || continue
+        base=${_cs_cmd##*/}; name=${base#sync-}; name=${name%.sh}
+        _sync_jobs+=("$name"); _sync_job_types+=(cron); _sync_job_scheds+=("$_cs_sched")
+        _sync_job_paused+=("$_cs_paused"); _sync_job_lines+=("$line")
+    done <<< "$(crontab -l 2>/dev/null || true)"
     if [[ -d "$unit_dir" ]]; then
-        local timer_file
-        for timer_file in "$unit_dir"/sync-*.timer; do
-            [[ -f "$timer_file" ]] || continue
-            local tname oncal is_enabled paused=false status_tag=""
-            tname=$(basename "$timer_file" .timer)
-            tname="${tname#sync-}"
-            oncal=$(awk -F= '/^OnCalendar=/{print $2; exit}' "$timer_file")
-            is_enabled=$(systemctl --user is-enabled "sync-${tname}.timer" 2>/dev/null)
-            [[ "$is_enabled" != "enabled" ]] && paused=true
-
-            case "$filter" in
-                active) $paused && continue ;;
-                paused) $paused || continue ;;
-            esac
-
-            $paused && status_tag=" ${YELLOW}(paused)${NC}"
-            echo -e "    ${BOLD}${i})${NC} ${tname}  [${oncal}]  ${DIM}timer${NC}${status_tag}"
-            _sync_jobs+=("$tname")
-            _sync_job_lines+=("$oncal")     # for timer, "line" holds the OnCalendar spec
-            _sync_job_types+=("timer")
-            ((i++))
+        for tf in "$unit_dir"/sync-*.timer; do
+            [[ -f "$tf" ]] || continue
+            base=${tf##*/}; name=${base#sync-}; name=${name%.timer}
+            oncal=$(awk -F= '/^OnCalendar=/{print $2; exit}' "$tf")
+            _sync_jobs+=("$name"); _sync_job_types+=(timer); _sync_job_scheds+=("$oncal"); _sync_job_lines+=("$oncal")
+            if [[ "$(systemctl --user is-enabled "sync-${name}.timer" 2>/dev/null)" == enabled ]]; then
+                _sync_job_paused+=("")
+            else
+                _sync_job_paused+=(1)
+            fi
         done
     fi
-
-    if [[ ${#_sync_jobs[@]} -eq 0 ]]; then
-        return 1
-    fi
-    return 0
 }
 
-_sync_delete_job() {
-    echo ""
-    echo -e "  ${BOLD}Delete a sync job${NC}"
-    echo ""
+# Print the numbered job list from the registry (a menu number is an array index + 1).
+# rc 1 = no jobs.
+_sync_list_jobs() {
+    local i tag
+    _sync_registry_load
+    for i in "${!_sync_jobs[@]}"; do
+        tag=""
+        [[ -n "${_sync_job_paused[i]}" ]] && tag=" ${YELLOW}(paused)${NC}"
+        echo -e "    ${BOLD}$((i + 1)))${NC} ${_sync_jobs[i]}  [${_sync_job_scheds[i]}]  ${DIM}${_sync_job_types[i]}${NC}${tag}"
+    done
+    (( ${#_sync_jobs[@]} > 0 ))
+}
 
-    if ! _sync_list_jobs "all"; then
-        info "No sync jobs to delete."
-        return
-    fi
-
+# Delete a job: typed confirm, then its cron line or timer, launcher/script, record and
+# log. The one delete used by the Delete menu and by Edit -> Delete. rc 0 also when the
+# user cancels (nothing removed); 1 = the cron line could not be removed.
+_sync_job_delete() {  # name type line
+    local name=$1 type=$2 line=$3
     echo ""
-    echo -e "    ${BOLD}0)${NC} Back"
-    echo ""
-    read -p "  Pick a job [number]: " pick
-    [[ -z "$pick" || "$pick" == "0" ]] && return
-    if [[ ! "$pick" =~ ^[0-9]+$ ]] || (( pick < 1 || pick > ${#_sync_jobs[@]} )); then
-        fail "Invalid choice."
-        return
-    fi
-
-    local job_name="${_sync_jobs[$((pick-1))]}"
-    local old_line="${_sync_job_lines[$((pick-1))]}"
-    local job_type="${_sync_job_types[$((pick-1))]}"
-    echo ""
-    _confirm_delete "sync-${job_name}" || return 0
-
-    if [[ "$job_type" == "cron" ]]; then
-        _cron_remove_line "$old_line" || return 1
+    _confirm_delete "sync-${name}" || return 3
+    if [[ "$type" == cron ]]; then
+        _cron_remove_line "$line" || return 1
     else
-        _sync_remove_timer "$job_name"
+        _sync_remove_timer "$name"
     fi
-
-    local script_path="$HOME/.local/bin/sync-${job_name}.sh"
-    local log_path="$HOME/.local/share/sync-jobs/${job_name}.log"
-    rm -f "$script_path" "$log_path"
-
-    ok "Deleted sync job '${job_name}'"
+    rm -f "$HOME/.local/bin/sync-${name}.sh" "$HOME/.local/share/sync-jobs/${name}.log" "$HOME/.local/share/sync-jobs/${name}.job"
+    ok "Deleted sync job '${name}'"
 }
 
 # Path-picker helpers shared by step_sync (recurring sync jobs) and
@@ -6193,7 +8037,7 @@ _pick_local_path() {
         if [[ "$show_presets" == "true" ]]; then
             _list_local_sources
             read -p "  Choose [number, path, q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             if [[ "$choice" =~ ^[0-9]+$ ]]; then
                 local_path="${sources[$choice]}"
             else
@@ -6201,7 +8045,7 @@ _pick_local_path() {
             fi
         else
             read -p "  Absolute path [q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             local_path="$choice"
         fi
 
@@ -6229,31 +8073,69 @@ _pick_local_path() {
     done
 }
 
+# _server_path_presets fills _sp_path[] / _sp_label[] from the server's real state, in one
+# ssh: the drives mounted under _DRIVE_ROOTS (findmnt, a /dev source, not /) and the data
+# paths of its ~/privcloud/.env (FILES / MEDIA / MUSIC_LOCATION) that exist and pass
+# _dest_drive_verdict. A path that is not there is never offered.
+_server_path_presets() {
+    local out kind a b l i dup
+    _sp_path=(); _sp_label=()
+    info "Checking the server's drives..."
+    out=$({ declare -p _DRIVE_ROOTS; declare -f _env_get _drive_verdict _existing_ancestor _dest_drive_verdict
+            cat <<'REMOTE'
+if command -v findmnt >/dev/null; then
+    findmnt -rn -o SOURCE,TARGET | while read -r s t; do
+        [[ "$s" == /dev/* ]] || continue
+        t=$(printf '%b' "$t"); [[ "$t" == / ]] && continue
+        for r in $_DRIVE_ROOTS; do [[ "$t" == "$r"/* ]] && printf 'drive|%s|%s\n' "$s" "$t"; done
+    done
+fi
+for k in FILES_LOCATION:Files MEDIA_LOCATION:Media MUSIC_LOCATION:Music; do
+    p=$(_env_get "${k%%:*}" "$HOME/privcloud/.env"); [[ -n "$p" && -d "$p" ]] || continue
+    [[ "$(_dest_drive_verdict "$p")" == ok ]] && printf 'env|%s|%s\n' "${k##*:}" "$p"
+done
+REMOTE
+          } | ssh "$SERVER_USER@$SERVER_IP" 'bash -s' 2>/dev/null) || { info "Could not read the server's drives - type a path."; return 0; }
+    while IFS='|' read -r kind a b; do
+        l=$a; [[ "$kind" == drive ]] && l="USB drive $a"
+        dup=""
+        for i in "${!_sp_path[@]}"; do
+            [[ "${_sp_path[i]}" == "$b" ]] && { _sp_label[i]+=", $l"; dup=1; }
+        done
+        [[ -n "$dup" ]] || { _sp_path+=("$b"); _sp_label+=("$l"); }
+    done <<<"$out"
+}
+
 _pick_server_path() {
     local validate="$1"
     local show_presets="${2:-true}"
+    local _sp_path=() _sp_label=() i
     if [[ "$show_presets" == "true" ]]; then
+        _server_path_presets
         echo ""
         echo -e "  ${BOLD}Server paths:${NC}"
-        echo "    1) /home/$SERVER_USER/data  (internal drive)"
-        echo "    2) /mnt/data           (USB drive)"
+        for i in "${!_sp_path[@]}"; do echo "    $((i+1))) ${_sp_path[i]}  (${_sp_label[i]})"; done
+        (( ${#_sp_path[@]} )) || echo "    (no drive or data folder found on the server)"
         echo ""
-        info "Or type a path directly (e.g. /mnt/data/media/My Music)"
+        info "Or type a path directly (e.g. /mnt/<drive>/media/My Music)"
         echo ""
     fi
     local attempts=0
     while (( attempts < 3 )); do
         if [[ "$show_presets" == "true" ]]; then
             read -p "  Choose [number, path, q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
-            case $choice in
-                1) server_path="/home/$SERVER_USER/data" ;;
-                2) server_path="/mnt/data" ;;
-                *) server_path="$choice" ;;
-            esac
+            [[ "$choice" == "q" ]] && return 3
+            if [[ "$choice" =~ ^[0-9]+$ ]]; then
+                if (( choice >= 1 && choice <= ${#_sp_path[@]} )); then server_path="${_sp_path[choice-1]}"
+                else
+                    ((attempts++))
+                    (( attempts < 3 )) && fail "No preset $choice - type a path. ($((3-attempts)) attempts left)" || { fail "3 invalid attempts. Aborting."; return 1; }
+                    continue
+                fi
+            else server_path="$choice"; fi
         else
             read -p "  Absolute path [q=back]: " choice
-            [[ "$choice" == "q" ]] && return 2
+            [[ "$choice" == "q" ]] && return 3
             server_path="$choice"
         fi
 
@@ -6304,8 +8186,7 @@ _pick_copy_mode() {
     echo -e "    ${BOLD}2)${NC} Only its contents   ${DIM}→ files land directly in the destination${NC}"
     echo -e "    ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Select [1/2]: " mode
-    [[ -z "$mode" || "$mode" == "0" ]] && return 2
+    local mode; _menu_choice mode "  Select [1/2]: " '[12]' || return 2
     [[ "$mode" == "2" ]] && copy_mode="contents" || copy_mode="folder"
 
     # Top-level listing of the source, used only to draw the preview tree.
@@ -6364,26 +8245,13 @@ _sync_one_time_backup() {
     echo ""
 
     local direction
-    local dir_attempts=0
-    while (( dir_attempts < 3 )); do
-        echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
-        echo -e "  ${BOLD}2)${NC} Download: server → laptop"
-        echo -e "  ${BOLD}3)${NC} Local:    laptop → laptop    ${DIM}(e.g. backup to a USB drive)${NC}"
-        echo -e "  ${BOLD}4)${NC} Server:   server → server    ${DIM}(e.g. /mnt/data → backup USB on the server)${NC}"
-        echo -e "  ${BOLD}0)${NC} Back"
-        echo ""
-        read -p "  Choice [1/2/3/4/0]: " direction
-        [[ "$direction" == "0" ]] && return 2
-        [[ "$direction" =~ ^[1234]$ ]] && break
-        ((dir_attempts++))
-        if (( dir_attempts < 3 )); then
-            fail "Invalid choice. Try again. ($((3-dir_attempts)) attempts left)"
-            echo ""
-        else
-            fail "3 invalid attempts. Aborting."
-            return 1
-        fi
-    done
+    echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
+    echo -e "  ${BOLD}2)${NC} Download: server → laptop"
+    echo -e "  ${BOLD}3)${NC} Local:    laptop → laptop    ${DIM}(e.g. backup to a USB drive)${NC}"
+    echo -e "  ${BOLD}4)${NC} Server:   server → server    ${DIM}(e.g. data drive → backup drive on the server)${NC}"
+    echo -e "  ${BOLD}0)${NC} Back"
+    echo ""
+    _menu_choice direction "  Choice [1/2/3/4/0]: " '[1-4]' || return 2
 
     case $direction in
         1)
@@ -6394,34 +8262,34 @@ _sync_one_time_backup() {
             echo ""
             echo -e "  ${BOLD}-- Destination (server) --${NC}"
             _pick_server_path false || return
+            _require_dest_drive server "$server_path" || return 1
             local dst_path="$server_path"
 
             local is_dir="false"
             [[ -d "$src_path" ]] && is_dir="true"
             _pick_copy_mode "$src_path" "$is_dir" "$dst_path" "local" || return
+            local link_note=""; _fold_dirlink local "$src_path"
             local rsync_src="$src_path/"
             local dest_display="$dst_path"
             if [[ "$copy_mode" == "folder" ]]; then
                 rsync_src="$src_path"
                 dest_display="$dst_path/$(basename "$src_path")"
             fi
-            _mirror_gate local "$src_path" "$dest_display" "rsync -avh --progress $(_shq "$rsync_src") $(_shq "$SERVER_USER@$SERVER_IP:$dst_path/")" || return
+            _mirror_gate local "$src_path" "$dest_display" "rsync $_RSYNC_FLAGS $(_shq "$rsync_src") $(_shq "$SERVER_USER@$SERVER_IP:$dst_path/")" server "$dst_path" || return
 
-            local src_size=$(du -sh "$src_path" 2>/dev/null | awk '{print $1}')
+            local src_size=$(_src_size "$src_path")
             echo ""
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             echo -e "  ${BOLD}↑ One-time upload: laptop → server${NC}"
-            echo -e "  From: $src_path ($src_size)"
+            echo -e "  From: $src_path ($src_size)$link_note"
             echo -e "  To:   $SERVER_USER@$SERVER_IP:$dest_display"
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            read -p "  Proceed? [y/N] " -n 1 -r
-            echo ""
-            [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
+            _mirror_confirm || return 3
 
             ssh -t "$SERVER_USER@$SERVER_IP" "sudo mkdir -p $(_shq "$dest_display") && sudo chown $SERVER_USER:$SERVER_USER $(_shq "$dest_display")" || { fail "Could not prepare destination."; return 1; }
-            rsync -avh --progress "${mirror_flag[@]}" "$rsync_src" "$SERVER_USER@$SERVER_IP:$dst_path/" || { fail "Backup failed."; return 1; }
+            rsync $_RSYNC_FLAGS "${mirror_flag[@]}" "$rsync_src" "$SERVER_USER@$SERVER_IP:$dst_path/" || { fail "Backup failed."; return 1; }
             ;;
         2)
             echo ""
@@ -6431,11 +8299,13 @@ _sync_one_time_backup() {
             echo ""
             echo -e "  ${BOLD}-- Destination (laptop) --${NC}"
             _pick_local_path false || return
+            _require_dest_drive local "$local_path" || return 1
             local dst_path="$local_path"
 
             local is_dir="false"
             ssh "$SERVER_USER@$SERVER_IP" "test -d $(_shq "$src_path")" 2>/dev/null && is_dir="true"
             _pick_copy_mode "$src_path" "$is_dir" "$dst_path" "server" || return
+            local link_note=""; _fold_dirlink server "$src_path"
             local rsync_src="$src_path/"
             local dest_display="$dst_path"
             if [[ "$copy_mode" == "folder" ]]; then
@@ -6463,22 +8333,20 @@ _sync_one_time_backup() {
                 sync_mode=append
                 info "ℹ Needs sudo (tar copy) — append only; mirror isn't possible for this copy."
             else
-                _mirror_gate server "$src_path" "$dest_display" "rsync -avh --progress $(_shq "$SERVER_USER@$SERVER_IP:$rsync_src") $(_shq "$dst_path/")" || return
+                _mirror_gate server "$src_path" "$dest_display" "rsync $_RSYNC_FLAGS $(_shq "$SERVER_USER@$SERVER_IP:$rsync_src") $(_shq "$dst_path/")" local "$dst_path" || return
             fi
 
             echo ""
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             echo -e "  ${BOLD}↓ One-time download: server → laptop${NC}"
-            echo -e "  From: $SERVER_USER@$SERVER_IP:$src_path"
+            echo -e "  From: $SERVER_USER@$SERVER_IP:$src_path$link_note"
             echo -e "  To:   $dest_display"
             _mirror_banner
             $needs_priv     && echo -e "  ${DIM}Source is root-owned — federver reads it under sudo.${NC}"
             $dst_needs_priv && echo -e "  ${DIM}Destination isn't writable — it's written under local sudo.${NC}"
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            read -p "  Proceed? [y/N] " -n 1 -r
-            echo ""
-            [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
+            _mirror_confirm || return 3
 
             # Authorize LOCAL sudo for this one copy, if the destination needs it.
             # Local sudo tickets survive between commands (same controlling terminal
@@ -6594,7 +8462,7 @@ _sync_one_time_backup() {
                     return 1
                 fi
             else
-                rsync -avh --progress "${mirror_flag[@]}" "$SERVER_USER@$SERVER_IP:$rsync_src" "$dst_path/" || { fail "Backup failed."; return 1; }
+                rsync $_RSYNC_FLAGS "${mirror_flag[@]}" "$SERVER_USER@$SERVER_IP:$rsync_src" "$dst_path/" || { fail "Backup failed."; return 1; }
             fi
             ;;
         3)
@@ -6605,34 +8473,34 @@ _sync_one_time_backup() {
             echo ""
             echo -e "  ${BOLD}-- Destination (laptop) --${NC}"
             _pick_local_path false || return
+            _require_dest_drive local "$local_path" || return 1
             local dst_path="$local_path"
 
             local is_dir="false"
             [[ -d "$src_path" ]] && is_dir="true"
             _pick_copy_mode "$src_path" "$is_dir" "$dst_path" "local" || return
+            local link_note=""; _fold_dirlink local "$src_path"
             local rsync_src="$src_path/"
             local dest_display="$dst_path"
             if [[ "$copy_mode" == "folder" ]]; then
                 rsync_src="$src_path"
                 dest_display="$dst_path/$(basename "$src_path")"
             fi
-            _mirror_gate local "$src_path" "$dest_display" "rsync -avh --progress $(_shq "$rsync_src") $(_shq "$dst_path/")" || return
+            _mirror_gate local "$src_path" "$dest_display" "rsync $_RSYNC_FLAGS $(_shq "$rsync_src") $(_shq "$dst_path/")" local "$dst_path" || return
 
-            local src_size=$(du -sh "$src_path" 2>/dev/null | awk '{print $1}')
+            local src_size=$(_src_size "$src_path")
             echo ""
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             echo -e "  ${BOLD}↪ One-time local copy: laptop → laptop${NC}"
-            echo -e "  From: $src_path ($src_size)"
+            echo -e "  From: $src_path ($src_size)$link_note"
             echo -e "  To:   $dest_display"
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            read -p "  Proceed? [y/N] " -n 1 -r
-            echo ""
-            [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
+            _mirror_confirm || return 3
 
             mkdir -p "$dst_path" || { fail "Could not create destination."; return 1; }
-            rsync -avh --progress "${mirror_flag[@]}" "$rsync_src" "$dst_path/" || { fail "Backup failed."; return 1; }
+            rsync $_RSYNC_FLAGS "${mirror_flag[@]}" "$rsync_src" "$dst_path/" || { fail "Backup failed."; return 1; }
             ;;
         4)
             echo ""
@@ -6643,12 +8511,14 @@ _sync_one_time_backup() {
             echo -e "  ${BOLD}-- Destination (server) --${NC}"
             info "Type the destination, e.g. a backup USB at /run/media/$SERVER_USER/<label>"
             _pick_server_path false || return
+            _require_dest_drive server "$server_path" || return 1
             local dst_path="$server_path"
 
             # Both paths live on the server; rsync runs there over one SSH session.
             local is_dir="false"
             ssh "$SERVER_USER@$SERVER_IP" "test -d $(_shq "$src_path")" 2>/dev/null && is_dir="true"
             _pick_copy_mode "$src_path" "$is_dir" "$dst_path" "server" || return
+            local link_note=""; _fold_dirlink server "$src_path"
             local rsync_src="$src_path/"
             local dest_display="$dst_path"
             if [[ "$copy_mode" == "folder" ]]; then
@@ -6666,21 +8536,19 @@ _sync_one_time_backup() {
                 _server_sudo_pw_prompt || pw_rc=$?
                 if (( pw_rc == 2 )); then fail "Server unreachable - nothing changed."; return 1; fi
                 if (( pw_rc != 0 )); then fail "Wrong sudo password - nothing changed."; return 1; fi
-                _mirror_preview sudo "$src_path" "$dest_display" "$(_mirror_dry_cmd "$append_cmd")" copy || { unset _SRV_PW; return 2; }
+                _mirror_preview sudo "$src_path" "$dest_display" "$(_mirror_dry_cmd "$append_cmd")" copy server "$dst_path" || { unset _SRV_PW; return 3; }
             fi
 
             echo ""
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             echo -e "  ${BOLD}⇄ One-time server copy: federver → federver${NC}"
-            echo -e "  From: $SERVER_USER@$SERVER_IP:$src_path"
+            echo -e "  From: $SERVER_USER@$SERVER_IP:$src_path$link_note"
             echo -e "  To:   $SERVER_USER@$SERVER_IP:$dest_display"
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             info "Runs with sudo on the server (Immich data is root-owned); you may be prompted for the server password."
 
-            read -p "  Proceed? [y/N] " -n 1 -r
-            echo ""
-            [[ ! $REPLY =~ ^[Yy]$ ]] && { unset _SRV_PW; info "Cancelled."; return; }
+            _mirror_confirm || { unset _SRV_PW; return 3; }
 
             if [[ "$sync_mode" == mirror ]]; then
                 _server_sudo_run "exec 2>&1; mkdir -p $(_shq "$dest_display") && $(_rsync_with "$append_cmd" --delete)" || { unset _SRV_PW; fail "Mirror failed."; return 1; }
@@ -6703,26 +8571,28 @@ _sync_one_time_backup() {
 
 step_manage_sync() {
     echo ""
-    echo -e "  ${BOLD}1)${NC} Status                            ${DIM}← all scheduled tasks${NC}"
-    echo -e "  ${BOLD}2)${NC} Sync - New                        ${DIM}← transfer files, run now or schedule${NC}"
-    echo -e "  ${BOLD}3)${NC} Sync - Edit job                   ${DIM}← schedule, pause, run, log, delete${NC}"
-    echo -e "  ${BOLD}4)${NC} Sync - Delete a job"
-    echo -e "  ${BOLD}5)${NC} Backup - One-time                 ${DIM}← ad-hoc rsync, no schedule${NC}"
-    echo -e "  ${BOLD}6)${NC} Backup - Immich (scheduled)       ${DIM}← set up / status / run / remove (DB + photos)${NC}"
-    echo -e "  ${BOLD}7)${NC} Monitor - Disk space              ${DIM}← Kuma heartbeat every 5 min${NC}"
+    echo -e "  ${BOLD}1)${NC} Status                  ${DIM}← all scheduled tasks${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Sync ──${NC}"
+    echo -e "  ${BOLD}2)${NC} New                     ${DIM}← transfer files, run now or schedule${NC}"
+    echo -e "  ${BOLD}3)${NC} Edit job                ${DIM}← schedule, pause, run, log, delete${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Backup ──${NC}"
+    echo -e "  ${BOLD}4)${NC} One-time                ${DIM}← ad-hoc rsync, no schedule${NC}"
+    echo -e "  ${BOLD}5)${NC} Immich (scheduled)      ${DIM}← set up / status / run / remove (DB + photos)${NC}"
+    echo ""
+    echo -e "  ${BOLD}── Monitor ──${NC}"
+    echo -e "  ${BOLD}6)${NC} Disk space              ${DIM}← Kuma heartbeat every 5 min${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choice [0-7]: " sync_choice
+    local sync_choice; _menu_choice sync_choice "  Choice [0-6]: " '[1-6]' || return 2
     case $sync_choice in
         1) _sync_show_status ;;
         2) step_sync ;;
         3) _sync_edit_job ;;
-        4) _sync_delete_job ;;
-        5) _sync_one_time_backup ;;
-        6) _on_server step_immich_backup_menu ;;
-        7) _on_server step_disk_monitor ;;
-        0) return 2 ;;
-        *) fail "Invalid choice." ;;
+        4) _sync_one_time_backup ;;
+        5) _on_server step_immich_backup_menu ;;
+        6) _on_server step_disk_monitor ;;
     esac
 }
 
@@ -6730,25 +8600,13 @@ step_sync() {
     info "Transfer or delete files between this laptop and the server."
     info "Run this from your LAPTOP, not over SSH."
     echo ""
-    local dir_attempts=0
-    while (( dir_attempts < 3 )); do
-        echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
-        echo -e "  ${BOLD}2)${NC} Download: server → laptop"
-        echo -e "  ${BOLD}3)${NC} Delete:   remove files"
-        echo -e "  ${BOLD}0)${NC} Back"
-        echo ""
-        read -p "  Choice [1/2/3/0]: " direction
-        [[ "$direction" == "0" ]] && return 2
-        [[ "$direction" =~ ^[123]$ ]] && break
-        ((dir_attempts++))
-        if (( dir_attempts < 3 )); then
-            fail "Invalid choice. Try again. ($((3-dir_attempts)) attempts left)"
-            echo ""
-        else
-            fail "3 invalid attempts. Aborting."
-            return 1
-        fi
-    done
+    local direction
+    echo -e "  ${BOLD}1)${NC} Upload:   laptop → server"
+    echo -e "  ${BOLD}2)${NC} Download: server → laptop"
+    echo -e "  ${BOLD}3)${NC} Delete:   remove files"
+    echo -e "  ${BOLD}0)${NC} Back"
+    echo ""
+    _menu_choice direction "  Choice [1/2/3/0]: " '[1-3]' || return 2
 
     case $direction in
         1)
@@ -6758,6 +8616,7 @@ step_sync() {
             echo ""
             echo -e "  ${BOLD}-- Destination (server) --${NC}"
             _pick_server_path false || return
+            _require_dest_drive server "$server_path" || return 1
 
             [[ -d "$local_path" ]] && local is_dir="true" || local is_dir="false"
             _pick_copy_mode "$local_path" "$is_dir" "$server_path" "local" || return
@@ -6769,7 +8628,7 @@ step_sync() {
             fi
             _mirror_ask
 
-            src_size=$(du -sh "$local_path" 2>/dev/null | awk '{print $1}')
+            src_size=$(_src_size "$local_path")
             echo ""
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
             echo -e "  ${BOLD}↑ Upload: laptop → server${NC}"
@@ -6778,17 +8637,7 @@ step_sync() {
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            # Shell-quote every interpolated path with _shq (printf %q): these
-            # strings are run via `bash -c` AND written verbatim into a scheduled
-            # job script, so an unquoted path with a space/quote/$/backtick would
-            # word-split or inject. The mkdir runs on the SERVER, so quote it once
-            # for the remote shell, then quote the whole ssh command for the local
-            # one. rsync's -s (--protect-args) stops the remote shell from
-            # re-splitting the path, so _shq only has to satisfy the local shell.
-            local remote_mkdir="sudo mkdir -p $(_shq "$dest_display") && sudo chown $(_shq "$SERVER_USER:$SERVER_USER") $(_shq "$dest_display")"
-            local pre_cmd="ssh -t $(_shq "$SERVER_USER@$SERVER_IP") $(_shq "$remote_mkdir")"
-            local rsync_cmd="rsync -avh --progress -s $(_shq "$rsync_src") $(_shq "$SERVER_USER@$SERVER_IP:$server_path/")"
-            _sync_execute_or_schedule "upload" "$local_path" "$dest_display" "$rsync_cmd" "$pre_cmd" "$sync_mode" local
+            _sync_execute_or_schedule upload "$local_path" "$server_path" "$copy_mode" "$sync_mode"
             ;;
 
         2)
@@ -6798,6 +8647,7 @@ step_sync() {
             echo ""
             echo -e "  ${BOLD}-- Destination (laptop) --${NC}"
             _pick_local_path false || return
+            _require_dest_drive local "$local_path" || return 1
 
             local is_dir="false"
             ssh "$SERVER_USER@$SERVER_IP" "test -d $(_shq "$server_path")" 2>/dev/null && is_dir="true"
@@ -6818,12 +8668,7 @@ step_sync() {
             _mirror_banner
             echo -e "  ${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
-            # Shell-quote every path with _shq (see the upload branch): the dest
-            # mkdir runs locally here; rsync -s (--protect-args) keeps the remote
-            # source path from being re-split by the server's shell.
-            local pre_cmd="sudo mkdir -p $(_shq "$dest_display")"
-            local rsync_cmd="rsync -avh --progress -s $(_shq "$SERVER_USER@$SERVER_IP:$rsync_src") $(_shq "$local_path/")"
-            _sync_execute_or_schedule "download" "$server_path" "$dest_display" "$rsync_cmd" "$pre_cmd" "$sync_mode" server
+            _sync_execute_or_schedule download "$server_path" "$local_path" "$copy_mode" "$sync_mode"
             ;;
 
         3)
@@ -6833,8 +8678,7 @@ step_sync() {
             echo -e "    ${BOLD}2)${NC} Server"
             echo -e "    ${BOLD}0)${NC} Back"
             echo ""
-            read -p "  Where [0/1/2]: " del_where
-            [[ -z "$del_where" || "$del_where" == "0" ]] && return 2
+            local del_where; _menu_choice del_where "  Where [0/1/2]: " '[12]' || return 2
 
             case $del_where in
                 1)
@@ -6846,7 +8690,7 @@ step_sync() {
                     echo -e "  ${RED}This will permanently delete: $del_path${NC}"
                     read -p "  Are you sure? [y/N] " -n 1 -r
                     echo ""
-                    [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
+                    [[ ! $REPLY =~ ^[Yy]$ ]] && return 3
                     sudo rm -rf "$del_path" || { fail "Delete failed."; return 1; }
                     ;;
                 2)
@@ -6858,12 +8702,8 @@ step_sync() {
                     echo -e "  ${RED}This will permanently delete: $SERVER_USER@$SERVER_IP:$del_path${NC}"
                     read -p "  Are you sure? [y/N] " -n 1 -r
                     echo ""
-                    [[ ! $REPLY =~ ^[Yy]$ ]] && info "Cancelled." && return
-                    ssh -t "$SERVER_USER@$SERVER_IP" "sudo rm -rf '$del_path'" || { fail "Delete failed."; return 1; }
-                    ;;
-                *)
-                    fail "Invalid choice."
-                    return
+                    [[ ! $REPLY =~ ^[Yy]$ ]] && return 3
+                    ssh -t "$SERVER_USER@$SERVER_IP" "sudo rm -rf $(_shq "$del_path")" || { fail "Delete failed."; return 1; }
                     ;;
             esac
 
@@ -6883,16 +8723,16 @@ step_status() {
 
     if [[ "$remote" == "true" ]]; then
         local server_info
-        server_info=$( { declare -f _ts_ipv4 _ts_state _ps_autostart _smb_summary _smb_folder_check _smb_sessions _smb_devices _smb_devname; cat <<'REMOTE_STATUS'
+        server_info=$( { declare -p _DRIVE_ROOTS; declare -f _ts_ipv4 _ts_state _ps_autostart _env_get _smb_summary _drive_verdict _smb_folder_check _smb_sessions _smb_devices _smb_devname; cat <<'REMOTE_STATUS'
             echo "@@HOSTNAME@@$(hostname)"
             echo "@@IP@@$(hostname -I | awk '{print $1}')"
             echo "@@TS_STATE@@$(_ts_state)"
             echo "@@UPTIME@@$(uptime -p 2>/dev/null | sed 's/^up //')"
             echo "@@LOAD@@$(awk '{print $1", "$2", "$3}' /proc/loadavg 2>/dev/null)"
-            echo "@@FILES@@$(grep FILES_LOCATION ~/privcloud/.env 2>/dev/null | cut -d= -f2)"
-            echo "@@MUSIC@@$(grep MUSIC_LOCATION ~/privcloud/.env 2>/dev/null | cut -d= -f2)"
-            echo "@@UPLOAD@@$(grep UPLOAD_LOCATION ~/privcloud/.env 2>/dev/null | cut -d= -f2)"
-            echo "@@DB@@$(grep DB_DATA_LOCATION ~/privcloud/.env 2>/dev/null | cut -d= -f2)"
+            echo "@@FILES@@$(_env_get FILES_LOCATION ~/privcloud/.env)"
+            echo "@@MUSIC@@$(_env_get MUSIC_LOCATION ~/privcloud/.env)"
+            echo "@@UPLOAD@@$(_env_get UPLOAD_LOCATION ~/privcloud/.env)"
+            echo "@@DB@@$(_env_get DB_DATA_LOCATION ~/privcloud/.env)"
             echo "@@MEM_START@@"
             free -h 2>/dev/null | awk '/^Mem:/{print "mem|"$2"|"$3"|"$7} /^Swap:/{print "swap|"$2"|"$3}'
             echo "@@MEM_END@@"
@@ -6936,10 +8776,10 @@ REMOTE_STATUS
         UPTIME=$(uptime -p 2>/dev/null | sed 's/^up //')
         LOAD=$(awk '{print $1", "$2", "$3}' /proc/loadavg 2>/dev/null)
         local SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-        FILES=$(grep FILES_LOCATION "$SCRIPT_DIR/.env" 2>/dev/null | cut -d= -f2)
-        MUSIC=$(grep MUSIC_LOCATION "$SCRIPT_DIR/.env" 2>/dev/null | cut -d= -f2)
-        UPLOAD=$(grep UPLOAD_LOCATION "$SCRIPT_DIR/.env" 2>/dev/null | cut -d= -f2)
-        DB=$(grep DB_DATA_LOCATION "$SCRIPT_DIR/.env" 2>/dev/null | cut -d= -f2)
+        FILES=$(_env_get FILES_LOCATION "$SCRIPT_DIR/.env")
+        MUSIC=$(_env_get MUSIC_LOCATION "$SCRIPT_DIR/.env")
+        UPLOAD=$(_env_get UPLOAD_LOCATION "$SCRIPT_DIR/.env")
+        DB=$(_env_get DB_DATA_LOCATION "$SCRIPT_DIR/.env")
         MEM=$(free -h 2>/dev/null | awk '/^Mem:/{print "mem|"$2"|"$3"|"$7} /^Swap:/{print "swap|"$2"|"$3}')
         CONTAINERS=$(_ps_autostart docker 2>/dev/null)
         DSTATS=$(docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' 2>/dev/null)
@@ -7085,7 +8925,7 @@ step_power() {
     echo -e "  ${BOLD}1)${NC} Shutdown"
     echo -e "  ${BOLD}2)${NC} Restart"
     echo ""
-    read -p "  Choose [1/2]: " power_choice
+    local power_choice; _menu_choice power_choice "  Choose [1/2]: " '[12]' || return 2
 
     # Run locally when on server, SSH from laptop.
     local runner
@@ -7106,7 +8946,7 @@ step_power() {
                 ok "Shutting down..."
                 $runner shutdown now
             else
-                info "Cancelled."
+                return 3
             fi
             ;;
         2)
@@ -7119,11 +8959,8 @@ step_power() {
                 ok "Restarting..."
                 $runner reboot
             else
-                info "Cancelled."
+                return 3
             fi
-            ;;
-        *)
-            fail "Invalid choice."
             ;;
     esac
 }
@@ -7344,7 +9181,7 @@ step_reset_password() {
     echo -e "  ${BOLD}4)${NC} Uptime Kuma     ${DIM}(port 3001)${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Which service? " reset_choice
+    local reset_choice; _menu_choice reset_choice "  Which service? " '[1-4]' || return 2
 
     case $reset_choice in
         1)
@@ -7401,9 +9238,9 @@ step_reset_password() {
                 return
             fi
             cd "$SCRIPT_DIR"
-            sg docker -c "docker compose down navidrome" > /dev/null 2>&1
+            _compose down navidrome > /dev/null 2>&1
             sg docker -c "docker volume rm privcloud_navidrome-data" > /dev/null 2>&1
-            sg docker -c "docker compose up -d navidrome" > /dev/null 2>&1
+            _compose up -d navidrome > /dev/null 2>&1
             ok "Navidrome reset. Open to create a new account:"
             echo -e "    ${BLUE}http://$IP:4533${NC}"
             ;;
@@ -7414,16 +9251,15 @@ step_reset_password() {
             read -p "  Continue? [y/N] " -n 1 -r
             echo ""
             if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                return
+                return 3
             fi
             cd "$SCRIPT_DIR"
-            sg docker -c "docker compose down uptime-kuma" > /dev/null 2>&1
+            _compose down uptime-kuma > /dev/null 2>&1
             sg docker -c "docker volume rm privcloud_uptime-kuma-data" > /dev/null 2>&1
-            sg docker -c "docker compose up -d uptime-kuma" > /dev/null 2>&1
+            _compose up -d uptime-kuma > /dev/null 2>&1
             ok "Uptime Kuma reset. Open to create new account:"
             echo -e "    ${BLUE}http://$IP:3001${NC}"
             ;;
-        0|*) return ;;
     esac
 }
 
@@ -7440,11 +9276,10 @@ _SMB_IMAGE="ghcr.io/servercontainers/samba:smbd-only-latest"
 _SMB_DIR="/opt/samba"   # kept on Uninstall; samba.env (login + password) and shares.conf, root 600
 _SMB_SETTLE=1           # seconds between "is it up yet" polls
 _SMB_POLL=3             # seconds between phone-connect polls
-_SMB_DRIVE_ROOTS="/mnt /run/media"   # folders here must sit on a real /dev/* mount
 _SMB_WAIT_TRIES=40      # x _SMB_POLL = 2 minutes
 _SMB_NAMES=(); _SMB_PATHS=(); _SMB_USER=""; _SMB_PW=""; _SMB_REAL=""
 
-_smb_exists()  { sudo docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx samba; }
+_smb_exists()  { sudo docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "${1:-samba}"; }
 _smb_running() { sudo docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samba; }
 _smb_listening() { sudo ss -ltnH 'sport = :445' 2>/dev/null | grep -q .; }
 
@@ -7560,25 +9395,24 @@ _smb_add_folder() {
     _SMB_NAMES+=("$name"); _SMB_PATHS+=("$_SMB_REAL")
 }
 
-# ✓ ok / missing / notdir / unmounted. Under /mnt and /run/media the folder
-# must sit on a real mount whose source is a /dev/* device: a bare directory on
-# the system disk (drive not plugged in) or an autofs/stub mount is not it.
+# Maps _drive_verdict to ok / missing / unmounted / unknown. An empty folder on a
+# real mount is fine to share; a bare folder on the system disk (drive not
+# plugged in) or an autofs/stub mount is "unmounted"; unknown (no findmnt) is
+# not ok, so every action that needs ok refuses.
 _smb_folder_check() {
-    local p=$1 t s r
-    [[ -d "$p" ]] || { echo missing; return; }
-    for r in ${_SMB_DRIVE_ROOTS:-/mnt /run/media}; do
-        [[ "$p" == "$r"/* ]] || continue
-        t=$(findmnt -n -o TARGET -T "$p" 2>/dev/null)
-        s=$(findmnt -n -o SOURCE -T "$p" 2>/dev/null)
-        if [[ -z "$t" || "$t" == / || "$s" != /dev/* ]]; then echo unmounted; return; fi
-    done
-    echo ok
+    case $(_drive_verdict "$1") in
+        ok|empty) echo ok ;;
+        missing)  echo missing ;;
+        unknown)  echo unknown ;;
+        *)        echo unmounted ;;
+    esac
 }
 
 _smb_folder_reason() { # check-result
     case "$1" in
         ok) ;;
         missing) echo "folder missing" ;;
+        unknown) echo "cannot check the drive (findmnt missing)" ;;
         *) echo "drive not mounted" ;;
     esac
 }
@@ -7702,7 +9536,7 @@ _smb_apply() {
     if (( ! up )); then
         echo -e "  ${RED}✗ FILE SHARING IS NOT RUNNING.${NC} The old container is gone and the new one did not come up."
         sudo docker logs --tail 20 samba 2>&1
-        echo -e "  ${BOLD}Recover:${NC} run ${BOLD}federver -> 16${NC} again (it reuses your saved folders and password), or ${BOLD}Start${NC} if the menu offers it."
+        echo -e "  ${BOLD}Recover:${NC} run ${BOLD}federver -> 15${NC} again (it reuses your saved folders and password), or ${BOLD}Start${NC} if the menu offers it."
         return 1
     fi
     if (( was_stopped )); then
@@ -7783,7 +9617,7 @@ _smb_summary_render() { # summary-line [devices-lines]   (the (s) Status section
                      done <<<"${2:-}" ;;
         stopped-off) echo -e "    ${RED}✗ stopped (autostart off)${NC}" ;;
         stopped)     echo -e "    ${RED}✗ not running${NC}" ;;
-        *)           echo -e "    ${DIM}not set up (federver → 16)${NC}" ;;
+        *)           echo -e "    ${DIM}not set up (federver → 15)${NC}" ;;
     esac
 }
 
@@ -7863,7 +9697,7 @@ _smb_wait_phone() {
         fi
     done
     warn "No phone connected within the wait. Common causes: Tailscale is off on the phone, or the password was typed wrong."
-    info "Try later: federver -> 16 shows connected devices."
+    info "Try later: federver -> 15 shows connected devices."
 }
 
 # ── set up ──
@@ -7903,7 +9737,7 @@ _smb_setup() {
     printf '  Continue? [Y/n] '
     read -n 1 -r
     echo ""
-    if [[ "$REPLY" =~ ^[Nn]$ ]]; then info "Cancelled. Nothing changed."; return 0; fi
+    if [[ "$REPLY" =~ ^[Nn]$ ]]; then return 3; fi
     echo ""
     if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         fail "Login name '$user' is not usable as a Samba user (lowercase letters, digits, _ and - only)."
@@ -7918,7 +9752,7 @@ _smb_setup() {
     if _smb_listening; then
         fail "Port 445 is already in use:"
         sudo ss -ltnpH 'sport = :445' 2>/dev/null | sed 's/^/    /'
-        if sudo docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx samba-poc; then
+        if _smb_exists samba-poc; then
             echo -e "  The Samba proof-of-concept container is still there. Remove it first:"
             echo -e "    ${YELLOW}cd ~/samba-poc && docker compose -p samba-poc down && rm -rf ~/samba-poc${NC}"
         else
@@ -7959,7 +9793,7 @@ _smb_setup() {
             else printf '  Another folder? (path, Enter = done): '; fi
             read -r f || f=""
             if [[ -z "$f" ]]; then
-                (( first )) && { info "Cancelled. Nothing changed."; return 0; }
+                (( first )) && return 3
                 break
             fi
             if _smb_add_folder "$f"; then first=0; ok "Sharing ${_SMB_NAMES[-1]}"; fi
@@ -8029,7 +9863,7 @@ _smb_manage_password() {
     printf '  New password (Enter = keep, g = generate, or type one): '
     IFS= read -r -s in || in=""
     echo ""
-    [[ -z "$in" ]] && { info "Password kept."; return 0; }
+    [[ -z "$in" ]] && return 3
     if [[ "$in" == g ]]; then
         _SMB_PW=$(_smb_gen_password) || { fail "Could not generate a password (openssl failed)."; return 1; }
     else
@@ -8056,7 +9890,7 @@ _smb_uninstall() {
     echo -e "    ${GREEN}•${NC} $_SMB_DIR/ (login, password, folder list); your files are never touched"
     echo -e "  ${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    _confirm_delete samba || return 0
+    _confirm_delete samba || return 3
     info "Removing samba container..."
     sudo docker rm -f samba > /dev/null 2>&1
     if ! _container_gone samba; then
@@ -8081,11 +9915,8 @@ step_samba() {
         echo -e "  ${BOLD}1)${NC} Set up"
         echo -e "  ${BOLD}0)${NC} Back"
         echo ""
-        read -p "  Choose: " choice
-        case $choice in
-            1) _smb_setup ;;
-            0|*) return ;;
-        esac
+        _menu_choice choice "  Choose: " '1' || return 2
+        _smb_setup
         return
     fi
     _smb_status
@@ -8099,7 +9930,7 @@ step_samba() {
     echo -e "  ${BOLD}7)${NC} ${RED}Uninstall${NC}                 ${DIM}<- remove container, keep $_SMB_DIR${NC}"
     echo -e "  ${BOLD}0)${NC} Back"
     echo ""
-    read -p "  Choose: " choice
+    local choice; _menu_choice choice "  Choose: " '[1-7]' || return 2
     case $choice in
         1) _smb_status ;;
         2) _smb_manage_folders ;;
@@ -8108,12 +9939,20 @@ step_samba() {
         5) info "Stopping...";   _svc_power stop samba    && ok "Stopped."   || { fail "Stop failed.";    return 1; } ;;
         6) info "Restarting..."; _svc_power restart samba && ok "Restarted." || { fail "Restart failed."; return 1; } ;;
         7) _smb_uninstall ;;
-        0|*) return ;;
     esac
 }
 # ── end SMB file sharing ─────────────────────────────
 
 # ── CLI argument handling (used by SSH routing) ─────
+# `setup.sh --run-job <name>`: what a sync-job launcher runs (cron / systemd timer).
+# Output goes to the job's log, as before; the exit code is the job's.
+if [[ "${1:-}" == "--run-job" && -n "${2:-}" ]]; then
+    mkdir -p "$HOME/.local/share/sync-jobs"
+    exec >>"$HOME/.local/share/sync-jobs/$2.log" 2>&1
+    _sync_job_run "$2"
+    exit $?
+fi
+
 if [[ "${1:-}" == "--run" && -n "${2:-}" ]]; then
     # Guard against stale checkouts: if the requested function doesn't exist
     # in this copy of setup.sh, auto-pull from main and re-exec. One retry
@@ -8124,7 +9963,7 @@ if [[ "${1:-}" == "--run" && -n "${2:-}" ]]; then
             fail "Step '$2' is not defined even after git pull."
             exit 1
         fi
-        info "Step '$2' not found — pulling latest from main..."
+        info "Step '$2' not found — pulling latest of $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "this branch")..."
         git pull --ff-only > /dev/null 2>&1 || true
         export _SETUP_RETRIED=1
         exec "$0" "$@"
@@ -8168,16 +10007,16 @@ else
             6)  run_step "[6] Manage firewall" "_on_server step_firewall" ;;
             7)  run_step "[7] Manage services" step_services_wrapper ;;
             8)  run_step "[8] Manage Tailscale" step_tailscale ;;
-            9)  run_step "[9] Manage WireGuard" "_on_server step_wireguard" ;;
-            10) run_step "[10] Manage AdGuard" "_on_server step_adguard" ;;
-            11) run_step "[11] Manage storage" "_on_server step_storage" ;;
-            12) run_step "[12] Manage Syncthing" step_syncthing ;;
-            13) run_step "[13] Manage remote desktop" "_on_server step_remotedesktop" ;;
-            14) run_step "[14] Manage sync and backups" step_manage_sync ;;
-            15) run_step "[15] Save to pass" step_save_to_pass ;;
-            16) run_step "[16] Connect phone (Files app)" "_on_server step_samba" ;;
+            9)  run_step "[9] Manage Immich" step_immich ;;
+            10) run_step "[10] Manage WireGuard" "_on_server step_wireguard" ;;
+            11) run_step "[11] Manage AdGuard" "_on_server step_adguard" ;;
+            12) run_step "[12] Manage storage" "_on_server step_storage" ;;
+            13) run_step "[13] Manage Syncthing" step_syncthing ;;
+            14) run_step "[14] Manage remote desktop" "_on_server step_remotedesktop" ;;
+            15) run_step "[15] Connect phone (Files app)" "_on_server step_samba" ;;
+            16) run_step "[16] Manage sync and backups" step_manage_sync ;;
+            17) run_step "[17] Save to pass" step_save_to_pass ;;
             s)  run_step "[s] Status" step_status ;;
-            i)  run_step "[i] Immich (privcloud)" step_immich ;;
             p)  run_step "[p] Power" step_power ;;
             r)  run_step "[r] Reset password" "_on_server step_reset_password" ;;
             a)  run_step "Run all (3-7)" "_on_server run_all" ;;

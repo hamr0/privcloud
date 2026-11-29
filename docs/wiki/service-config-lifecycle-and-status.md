@@ -7,16 +7,16 @@ sources:
 
 # Service config, lifecycle and status
 
-This page covers two pieces of the single-source spec: Piece 5 (`.env` and compose files) and Piece 4 (service lifecycle and status). Piece 5 closes D5 (structural part), D4 and D33 (docs/archive/spec-single-source.md:333-335). Piece 4 closes D9 (structural part), D10, D11, D19, D25, D28 and D30 (docs/archive/spec-single-source.md:376-378).
+This page covers two pieces of the single-source spec: Piece 5 (`.env` and compose files) and Piece 4 (service lifecycle and status). Piece 5 closes D5 (structural part), D4 and D33 (docs/archive/spec-single-source.md:333-335), plus D26, D15, D16 and D17 from the shared lib folded in from the former piece 8. Piece 4 closes D9 (structural part), D10, D11, D19, D25, D28 and D30 (docs/archive/spec-single-source.md:376-378).
 
 ## Piece 5: `.env` and compose files
 
 ### D5: readers and writers of `.env`
 
 - Several readers exist: `_env_get` in setup.sh (26 call sites, strips quotes), an `envget` inside the generated disk-check (handles inline comments and whitespace), privcloud's `env_get` (11 call sites, no quote strip), and inline unanchored greps in the remote and local status code (docs/archive/spec-single-source.md:339).
-- Writers are `_set_env` (a `sed -i` substitution, so `|`, `&` and `\` corrupt a value), privcloud `cmd_config`, and `.env.example`, which still has the stale `DATA_ROOT` key and no `FILES_LOCATION` (docs/archive/spec-single-source.md:340).
+- Writers are `_set_env` (a `sed -i` substitution, so `|`, `&` and `\` corrupt a value), privcloud `cmd_config`, and `.env.example`, which had the stale `DATA_ROOT` key and no `FILES_LOCATION` (docs/archive/spec-single-source.md:340); fixed on this branch: `.env.example` now carries `FILES_LOCATION`, no `DATA_ROOT` (tests/env-storage.sh D4). The `privcloud` script is gone, so its `cmd_config` writer is now `step_immich_config`.
 - The drift: quote handling differs across the three readers, and unanchored greps match any line containing the key, including a commented-out one (docs/archive/spec-single-source.md:341).
-- Design: one reader and one writer in `lib/env.sh`, namely `env_get KEY` and `env_set KEY VAL`. The writer updates in place with literal awk matching, anchored on `^KEY=`, handles quotes one way, and creates the line if missing. Both setup.sh and privcloud source it (docs/archive/spec-single-source.md:354).
+- Design: one reader and one writer in `lib/common.sh` (the shared lib, decided 2026-11-27), namely `env_get KEY` and `env_set KEY VAL`. The writer updates in place with literal awk matching, anchored on `^KEY=`, handles quotes one way, and creates the line if missing. Both setup.sh and privcloud source it (docs/archive/spec-single-source.md:354).
 - The generated disk-check keeps its own `envget` because it must be self-contained. A test asserts all three readers agree on one fixture (docs/archive/spec-single-source.md:355).
 - `step_status` gets anchored reads, and `_set_env` becomes a call to `env_set` (docs/archive/spec-single-source.md:356).
 - `.env.example` should match what `step_deploy` writes, with a test that every key `step_deploy` writes appears in it (docs/archive/spec-single-source.md:357).
@@ -25,7 +25,7 @@ This page covers two pieces of the single-source spec: Piece 5 (`.env` and compo
 ### D4: `patch_selinux`
 
 - privcloud's `patch_selinux` edits a tracked file, although the tracked compose file already carries `:Z`, and setup.sh never calls it even though `step_deploy` runs the same compose file (docs/archive/spec-single-source.md:345).
-- On a non-Enforcing host, `privcloud start` removes `:Z` with `sed -i` and leaves the tree dirty. A dirty compose file could make a later `git pull --ff-only` fail silently; this is marked UNVERIFIED and hypothetical (docs/archive/spec-single-source.md:346).
+- On a non-Enforcing host, starting the stack (federver → 7 → Start) removes `:Z` with `sed -i` and leaves the tree dirty. A dirty compose file could make a later `git pull --ff-only` fail silently; this is marked UNVERIFIED and hypothetical (docs/archive/spec-single-source.md:346).
 - Design: never edit the tracked compose file. Either keep `:Z` committed and drop `patch_selinux`, or generate a git-ignored `docker-compose.selinux.yml` passed with a second `-f` when SELinux is not Enforcing. The recommendation is to keep `:Z` committed if non-SELinux hosts accept it, otherwise the override file (docs/archive/spec-single-source.md:358).
 
 ### D33: defaults
@@ -37,13 +37,13 @@ This page covers two pieces of the single-source spec: Piece 5 (`.env` and compo
 
 - Pin: `_env_get` in smb-share.sh stays green. Add `env_get`/`env_set` fixtures, three-reader agreement, `env_set` with values containing `|`, `&`, `\`, spaces and `=`, and a check that a commented-out key is not matched (docs/archive/spec-single-source.md:364).
 - Fail-first: make `env_set` unanchored and confirm the commented-key test fails (docs/archive/spec-single-source.md:365).
-- Gaps: nothing covers `cmd_config`, `patch_selinux` or `.env.example` parity (docs/archive/spec-single-source.md:366).
+- Gaps: nothing covers `step_immich_config` (was `cmd_config`), `patch_selinux` or `.env.example` parity (docs/archive/spec-single-source.md:366).
 - Size S to M, risk low to medium. `.env` holds the DB password, so `chmod 600` and `umask 077` behaviour must be kept (docs/archive/spec-single-source.md:367).
 - Acceptance (docs/archive/spec-single-source.md:368-372):
-  - One `env_get`/`env_set`, used by `privcloud config` and `_set_env`.
+  - One `env_get`/`env_set`, used by `step_immich_config` and `_set_env` (done: `_set_env` is the one writer, `_env_get` the one reader).
   - No unanchored `grep KEY .env` remains.
-  - `.env.example` has every key `step_deploy` writes and no `DATA_ROOT`.
-  - After `privcloud start` the tracked compose file is unmodified (`git status` clean).
+  - `.env.example` has every key `step_deploy` writes and no `DATA_ROOT` (the FILES_LOCATION/DATA_ROOT part is done and tested, tests/env-storage.sh D4; a full key-parity test is not).
+  - After federver → 7 → Start the tracked compose file is unmodified (`git status` clean).
 
 ## Piece 4: Service lifecycle and status
 

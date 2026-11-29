@@ -14,7 +14,7 @@ This page covers two pieces of the single-source spec: Piece 5 (`.env` and compo
 ### D5: readers and writers of `.env`
 
 - Several readers exist: `_env_get` in setup.sh (26 call sites, strips quotes), an `envget` inside the generated disk-check (handles inline comments and whitespace), privcloud's `env_get` (11 call sites, no quote strip), and inline unanchored greps in the remote and local status code (docs/archive/spec-single-source.md:339).
-- Writers are `_set_env` (a `sed -i` substitution, so `|`, `&` and `\` corrupt a value), privcloud `cmd_config`, and `.env.example`, which still has the stale `DATA_ROOT` key and no `FILES_LOCATION` (docs/archive/spec-single-source.md:340).
+- Writers are `_set_env` (a `sed -i` substitution, so `|`, `&` and `\` corrupt a value), privcloud `cmd_config`, and `.env.example`, which had the stale `DATA_ROOT` key and no `FILES_LOCATION` (docs/archive/spec-single-source.md:340); fixed on this branch: `.env.example` now carries `FILES_LOCATION`, no `DATA_ROOT` (tests/env-storage.sh D4). The `privcloud` script is gone, so its `cmd_config` writer is now `step_immich_config`.
 - The drift: quote handling differs across the three readers, and unanchored greps match any line containing the key, including a commented-out one (docs/archive/spec-single-source.md:341).
 - Design: one reader and one writer in `lib/common.sh` (the shared lib, decided 2026-11-27), namely `env_get KEY` and `env_set KEY VAL`. The writer updates in place with literal awk matching, anchored on `^KEY=`, handles quotes one way, and creates the line if missing. Both setup.sh and privcloud source it (docs/archive/spec-single-source.md:354).
 - The generated disk-check keeps its own `envget` because it must be self-contained. A test asserts all three readers agree on one fixture (docs/archive/spec-single-source.md:355).
@@ -42,7 +42,7 @@ This page covers two pieces of the single-source spec: Piece 5 (`.env` and compo
 - Acceptance (docs/archive/spec-single-source.md:368-372):
   - One `env_get`/`env_set`, used by `step_immich_config` and `_set_env` (done: `_set_env` is the one writer, `_env_get` the one reader).
   - No unanchored `grep KEY .env` remains.
-  - `.env.example` has every key `step_deploy` writes and no `DATA_ROOT`.
+  - `.env.example` has every key `step_deploy` writes and no `DATA_ROOT` (the FILES_LOCATION/DATA_ROOT part is done and tested, tests/env-storage.sh D4; a full key-parity test is not).
   - After federver → 7 → Start the tracked compose file is unmodified (`git status` clean).
 
 ## Piece 4: Service lifecycle and status
